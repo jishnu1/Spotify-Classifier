@@ -1,0 +1,36 @@
+database_path: "data/library.db"
+model_path: "data/model_bundle.joblib"
+
+playlists:
+  # Explicit allowlist of Spotify playlist IDs to train on & classify into.
+  # Keeps temporary/junk playlists from polluting the model.
+  target_ids: []
+  # Minimum tracks required for a playlist to be included in ML training
+  min_tracks_for_training: 10
+  # Optional catch-all playlist ID for low-confidence tracks (null = leave unsorted)
+  fallback_playlist_id: null
+
+enrichment:
+  negative_cache_ttl_days: 30
+  min_track_tags_before_artist_fallback: 3
+  enable_musicbrainz_fallback: true
+  enable_lastfm_similar: true
+
+rate_limits:
+  reccobeats_rps: 5.0
+  lastfm_rps: 4.0
+  musicbrainz_rps: 1.0 # Hard ceiling per MusicBrainz policy
+
+classification:
+  max_playlists_per_track: 3
+  auto_add_threshold: 0.75
+  review_threshold: 0.45
+  min_playlist_size_for_logreg: 40 # Below this, use Centroid Cosine Similarity
+  tag_stoplist:
+    - "seen live"
+    - "favorites"
+    - "favourite"
+    - "my music"
+    - "spotify"
+    - "albums i own"
+    - "under 2000 listeners"
