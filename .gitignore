@@ -1,6 +1,5 @@
 .env
-data/library.db
-data/model_bundle.joblib
+data/
 *.db
 *.joblib
 __pycache__/
