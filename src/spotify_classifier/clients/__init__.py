@@ -1,1 +1,1 @@
-"""External API clients."""
+"""External API clients for Spotify Classifier."""

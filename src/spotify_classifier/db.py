@@ -11,88 +11,109 @@ from typing import Any, Iterator
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tracks (
-    spotify_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
+    spotify_id      TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
     normalized_name TEXT NOT NULL,
-    artist_id TEXT NOT NULL,
-    artist_name TEXT NOT NULL,
-    album_name TEXT,
-    release_year INTEGER,
-    duration_ms INTEGER,
-    isrc TEXT,
-    is_liked INTEGER NOT NULL DEFAULT 0,
-    added_at TEXT,
-    updated_at TEXT NOT NULL
+    artist_id       TEXT NOT NULL,
+    artist_name     TEXT NOT NULL,
+    album_name      TEXT,
+    release_year    INTEGER,
+    duration_ms     INTEGER,
+    isrc            TEXT,
+    recording_mbid  TEXT,
+    artist_mbid     TEXT,
+    record_label    TEXT,
+    is_liked        INTEGER NOT NULL DEFAULT 0,
+    added_at        TEXT,
+    updated_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS playlists (
     playlist_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
+    name        TEXT NOT NULL,
     description TEXT,
-    is_target INTEGER NOT NULL DEFAULT 0,
+    is_target   INTEGER NOT NULL DEFAULT 0,
     snapshot_id TEXT,
-    updated_at TEXT NOT NULL
+    updated_at  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS playlist_tracks (
     playlist_id TEXT NOT NULL,
-    spotify_id TEXT NOT NULL,
-    added_at TEXT,
+    spotify_id  TEXT NOT NULL,
+    added_at    TEXT,
     PRIMARY KEY (playlist_id, spotify_id),
     FOREIGN KEY (playlist_id) REFERENCES playlists(playlist_id),
     FOREIGN KEY (spotify_id) REFERENCES tracks(spotify_id)
 );
 
 CREATE TABLE IF NOT EXISTS audio_features (
-    spotify_id TEXT PRIMARY KEY,
-    reccobeats_id TEXT,
-    acousticness REAL,
-    danceability REAL,
-    energy REAL,
+    spotify_id       TEXT PRIMARY KEY,
+    reccobeats_id    TEXT,
+    acousticness     REAL,
+    danceability     REAL,
+    energy           REAL,
     instrumentalness REAL,
-    liveness REAL,
-    loudness REAL,
-    speechiness REAL,
-    tempo REAL,
-    valence REAL,
-    fetched_at TEXT NOT NULL,
+    liveness         REAL,
+    loudness         REAL,
+    speechiness      REAL,
+    tempo            REAL,
+    valence          REAL,
+    fetched_at       TEXT NOT NULL,
     FOREIGN KEY (spotify_id) REFERENCES tracks(spotify_id)
 );
 
 CREATE TABLE IF NOT EXISTS track_tags (
     spotify_id TEXT NOT NULL,
-    source TEXT NOT NULL,
-    tag TEXT NOT NULL,
-    weight REAL NOT NULL,
+    source     TEXT NOT NULL, -- 'lb_bulk_tag' | 'mb_isrc' | 'discogs_genre' | 'discogs_style'
+    tag        TEXT NOT NULL,
+    weight     REAL NOT NULL, -- Normalized 0.0 to 1.0
     PRIMARY KEY (spotify_id, source, tag),
     FOREIGN KEY (spotify_id) REFERENCES tracks(spotify_id)
 );
 
-CREATE TABLE IF NOT EXISTS similar_tracks (
-    spotify_id TEXT NOT NULL,
-    similar_artist TEXT NOT NULL,
-    similar_name TEXT NOT NULL,
-    match_score REAL NOT NULL,
-    PRIMARY KEY (spotify_id, similar_artist, similar_name)
+CREATE TABLE IF NOT EXISTS similar_recordings (
+    recording_mbid         TEXT NOT NULL,
+    similar_recording_mbid TEXT NOT NULL,
+    score                  REAL NOT NULL,
+    PRIMARY KEY (recording_mbid, similar_recording_mbid)
+);
+
+CREATE TABLE IF NOT EXISTS similar_artists (
+    artist_mbid         TEXT NOT NULL,
+    similar_artist_mbid TEXT NOT NULL,
+    score               REAL NOT NULL,
+    PRIMARY KEY (artist_mbid, similar_artist_mbid)
+);
+
+CREATE TABLE IF NOT EXISTS discogs_album_cache (
+    artist_norm TEXT NOT NULL,
+    album_norm  TEXT NOT NULL,
+    discogs_id  INTEGER,
+    genres_json TEXT,
+    styles_json TEXT,
+    label       TEXT,
+    status      TEXT NOT NULL, -- 'found' | 'not_found'
+    fetched_at  TEXT NOT NULL,
+    PRIMARY KEY (artist_norm, album_norm)
 );
 
 CREATE TABLE IF NOT EXISTS enrichment_status (
-    spotify_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    status TEXT NOT NULL,
+    spotify_id      TEXT NOT NULL,
+    provider        TEXT NOT NULL,
+    status          TEXT NOT NULL, -- 'found' | 'not_found' | 'error'
     last_attempt_at TEXT NOT NULL,
     PRIMARY KEY (spotify_id, provider)
 );
 
 CREATE TABLE IF NOT EXISTS predictions (
-    run_id TEXT NOT NULL,
-    spotify_id TEXT NOT NULL,
-    playlist_id TEXT NOT NULL,
-    probability REAL NOT NULL,
-    bucket TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    spotify_id       TEXT NOT NULL,
+    playlist_id      TEXT NOT NULL,
+    probability      REAL NOT NULL,
+    bucket           TEXT NOT NULL, -- 'auto' | 'review' | 'low'
     explanation_json TEXT,
-    user_decision TEXT DEFAULT 'pending',
-    created_at TEXT NOT NULL,
+    user_decision    TEXT DEFAULT 'pending', -- 'pending' | 'approved' | 'rejected' | 'applied'
+    created_at       TEXT NOT NULL,
     PRIMARY KEY (run_id, spotify_id, playlist_id)
 );
 """
@@ -150,6 +171,9 @@ class Database:
                 "release_year": t.get("release_year"),
                 "duration_ms": t.get("duration_ms"),
                 "isrc": t.get("isrc"),
+                "recording_mbid": t.get("recording_mbid"),
+                "artist_mbid": t.get("artist_mbid"),
+                "record_label": t.get("record_label"),
                 "is_liked": int(t.get("is_liked", 0)),
                 "added_at": t.get("added_at"),
                 "updated_at": t.get("updated_at", now),
@@ -159,10 +183,14 @@ class Database:
         sql = """
         INSERT INTO tracks (
             spotify_id, name, normalized_name, artist_id, artist_name,
-            album_name, release_year, duration_ms, isrc, is_liked, added_at, updated_at
+            album_name, release_year, duration_ms, isrc,
+            recording_mbid, artist_mbid, record_label,
+            is_liked, added_at, updated_at
         ) VALUES (
             :spotify_id, :name, :normalized_name, :artist_id, :artist_name,
-            :album_name, :release_year, :duration_ms, :isrc, :is_liked, :added_at, :updated_at
+            :album_name, :release_year, :duration_ms, :isrc,
+            :recording_mbid, :artist_mbid, :record_label,
+            :is_liked, :added_at, :updated_at
         )
         ON CONFLICT(spotify_id) DO UPDATE SET
             name = excluded.name,
@@ -173,12 +201,47 @@ class Database:
             release_year = COALESCE(excluded.release_year, tracks.release_year),
             duration_ms = COALESCE(excluded.duration_ms, tracks.duration_ms),
             isrc = COALESCE(excluded.isrc, tracks.isrc),
+            recording_mbid = COALESCE(excluded.recording_mbid, tracks.recording_mbid),
+            artist_mbid = COALESCE(excluded.artist_mbid, tracks.artist_mbid),
+            record_label = COALESCE(excluded.record_label, tracks.record_label),
             is_liked = MAX(tracks.is_liked, excluded.is_liked),
             added_at = COALESCE(tracks.added_at, excluded.added_at),
             updated_at = excluded.updated_at;
         """
         with self.session() as conn:
             conn.executemany(sql, rows)
+
+    def update_track_mbids(
+        self,
+        spotify_id: str,
+        recording_mbid: str | None,
+        artist_mbid: str | None = None,
+    ) -> None:
+        with self.session() as conn:
+            conn.execute(
+                """
+                UPDATE tracks
+                SET recording_mbid = COALESCE(?, recording_mbid),
+                    artist_mbid = COALESCE(?, artist_mbid),
+                    updated_at = ?
+                WHERE spotify_id = ?;
+                """,
+                (recording_mbid, artist_mbid, utc_now_iso(), spotify_id),
+            )
+
+    def update_track_label(self, spotify_id: str, record_label: str | None) -> None:
+        if not record_label:
+            return
+        with self.session() as conn:
+            conn.execute(
+                """
+                UPDATE tracks
+                SET record_label = ?,
+                    updated_at = ?
+                WHERE spotify_id = ?;
+                """,
+                (record_label, utc_now_iso(), spotify_id),
+            )
 
     def upsert_playlists(self, playlists: list[dict[str, Any]]) -> None:
         if not playlists:
@@ -311,28 +374,112 @@ class Database:
         with self.session() as conn:
             conn.executemany(sql, rows)
 
-    def upsert_similar_tracks(
-        self, spotify_id: str, similar: list[dict[str, Any]]
+    def upsert_similar_recordings(
+        self, recording_mbid: str, items: list[tuple[str, float]]
     ) -> None:
-        if not similar:
+        if not items:
             return
         rows = [
             {
-                "spotify_id": spotify_id,
-                "similar_artist": s["similar_artist"],
-                "similar_name": s["similar_name"],
-                "match_score": float(s["match_score"]),
+                "recording_mbid": recording_mbid,
+                "similar_recording_mbid": sim_mbid,
+                "score": float(score),
             }
-            for s in similar
+            for sim_mbid, score in items
         ]
         sql = """
-        INSERT INTO similar_tracks (spotify_id, similar_artist, similar_name, match_score)
-        VALUES (:spotify_id, :similar_artist, :similar_name, :match_score)
-        ON CONFLICT(spotify_id, similar_artist, similar_name) DO UPDATE SET
-            match_score = excluded.match_score;
+        INSERT INTO similar_recordings (recording_mbid, similar_recording_mbid, score)
+        VALUES (:recording_mbid, :similar_recording_mbid, :score)
+        ON CONFLICT(recording_mbid, similar_recording_mbid) DO UPDATE SET
+            score = excluded.score;
         """
         with self.session() as conn:
             conn.executemany(sql, rows)
+
+    def upsert_similar_artists(
+        self, artist_mbid: str, items: list[tuple[str, float]]
+    ) -> None:
+        if not items:
+            return
+        rows = [
+            {
+                "artist_mbid": artist_mbid,
+                "similar_artist_mbid": sim_mbid,
+                "score": float(score),
+            }
+            for sim_mbid, score in items
+        ]
+        sql = """
+        INSERT INTO similar_artists (artist_mbid, similar_artist_mbid, score)
+        VALUES (:artist_mbid, :similar_artist_mbid, :score)
+        ON CONFLICT(artist_mbid, similar_artist_mbid) DO UPDATE SET
+            score = excluded.score;
+        """
+        with self.session() as conn:
+            conn.executemany(sql, rows)
+
+    def get_discogs_album_cache(
+        self,
+        artist_norm: str,
+        album_norm: str,
+        negative_cache_ttl_days: int = 30,
+    ) -> sqlite3.Row | None:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=negative_cache_ttl_days)
+        ).isoformat()
+        with self.session() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM discogs_album_cache
+                WHERE artist_norm = ? AND album_norm = ?;
+                """,
+                (artist_norm, album_norm),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["status"] == "not_found" and row["fetched_at"] < cutoff:
+            return None
+        return row
+
+    def upsert_discogs_album_cache(
+        self,
+        artist_norm: str,
+        album_norm: str,
+        discogs_id: int | None,
+        genres: list[str],
+        styles: list[str],
+        label: str | None,
+        status: str,
+        fetched_at: str | None = None,
+    ) -> None:
+        ts = fetched_at or utc_now_iso()
+        sql = """
+        INSERT INTO discogs_album_cache (
+            artist_norm, album_norm, discogs_id, genres_json, styles_json,
+            label, status, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(artist_norm, album_norm) DO UPDATE SET
+            discogs_id = excluded.discogs_id,
+            genres_json = excluded.genres_json,
+            styles_json = excluded.styles_json,
+            label = excluded.label,
+            status = excluded.status,
+            fetched_at = excluded.fetched_at;
+        """
+        with self.session() as conn:
+            conn.execute(
+                sql,
+                (
+                    artist_norm,
+                    album_norm,
+                    discogs_id,
+                    json.dumps(genres),
+                    json.dumps(styles),
+                    label,
+                    status,
+                    ts,
+                ),
+            )
 
     def upsert_enrichment_status(
         self,
@@ -484,3 +631,57 @@ class Database:
                 """,
                 (decision, run_id, spotify_id, playlist_id),
             )
+
+    def get_playlist_track_ids(self, playlist_id: str) -> set[str]:
+        """Return set of spotify_ids already present in a playlist."""
+        with self.session() as conn:
+            rows = conn.execute(
+                "SELECT spotify_id FROM playlist_tracks WHERE playlist_id = ?;",
+                (playlist_id,),
+            ).fetchall()
+        return {str(r["spotify_id"]) for r in rows}
+
+    def get_acceptance_stats(
+        self, run_id: str | None = None, all_runs: bool = False
+    ) -> dict[str, Any]:
+        """Return decision counts and acceptance rate for a run or across all runs."""
+        counts: dict[str, Any] = {
+            "pending": 0,
+            "approved": 0,
+            "rejected": 0,
+            "applied": 0,
+            "reviewed": 0,
+            "acceptance_rate": None,
+        }
+        with self.session() as conn:
+            if all_runs:
+                rows = conn.execute(
+                    """
+                    SELECT user_decision, COUNT(*) AS cnt
+                    FROM predictions
+                    GROUP BY user_decision;
+                    """
+                ).fetchall()
+            else:
+                target_run = run_id or self.get_latest_run_id()
+                if not target_run:
+                    return counts
+                rows = conn.execute(
+                    """
+                    SELECT user_decision, COUNT(*) AS cnt
+                    FROM predictions
+                    WHERE run_id = ?
+                    GROUP BY user_decision;
+                    """,
+                    (target_run,),
+                ).fetchall()
+
+        for r in rows:
+            counts[r["user_decision"]] = int(r["cnt"])
+        accepted = counts["approved"] + counts["applied"]
+        reviewed = accepted + counts["rejected"]
+        counts["reviewed"] = reviewed
+        counts["acceptance_rate"] = (
+            round(accepted / reviewed, 4) if reviewed > 0 else None
+        )
+        return counts

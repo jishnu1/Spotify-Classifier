@@ -1,20 +1,28 @@
-"""Pipeline orchestration for sync, enrich, train, predict, and apply."""
+"""Pipeline orchestration for sync and 4-stage free API enrichment."""
 
 from __future__ import annotations
 
-from spotify_classifier.clients.lastfm import LastFmClient
+import json
+
+from spotify_classifier.clients.discogs import DiscogsClient
+from spotify_classifier.clients.listenbrainz import ListenBrainzClient
 from spotify_classifier.clients.musicbrainz import MusicBrainzClient
 from spotify_classifier.clients.reccobeats import ReccoBeatsClient
 from spotify_classifier.clients.spotify import SpotifyClient
 from spotify_classifier.config import AppConfig
 from spotify_classifier.db import Database
-from spotify_classifier.normalize import normalize_tag
+from spotify_classifier.normalize import (
+    normalize_album,
+    normalize_artist,
+    normalize_for_cache_key,
+    normalize_tag,
+)
 
 
 async def sync_library(
     config: AppConfig, db: Database, spotify: SpotifyClient
 ) -> dict[str, int]:
-    """Sync Liked Songs, user playlists, and playlist tracks into SQLite."""
+    """Sync Liked Songs, user playlists, and playlist items into SQLite."""
     db.init_schema()
 
     if not spotify.has_valid_token():
@@ -49,24 +57,29 @@ async def enrich_tracks(
     config: AppConfig,
     db: Database,
     reccobeats: ReccoBeatsClient | None = None,
-    lastfm: LastFmClient | None = None,
+    listenbrainz: ListenBrainzClient | None = None,
     musicbrainz: MusicBrainzClient | None = None,
+    discogs: DiscogsClient | None = None,
     retry_errors: bool = False,
 ) -> dict[str, int]:
-    """Enrich uncached tracks via ReccoBeats, Last.fm, and MusicBrainz fallback."""
+    """Run deterministic 4-stage enrichment waterfall with SQLite caching."""
     db.init_schema()
     ttl = config.enrichment.negative_cache_ttl_days
-    stoplist = {normalize_tag(s) for s in config.classification.tag_stoplist}
-    stats = {
+    stats: dict[str, int] = {
         "reccobeats_found": 0,
         "reccobeats_missed": 0,
-        "lastfm_found": 0,
-        "lastfm_missed": 0,
+        "listenbrainz_mbid_found": 0,
+        "listenbrainz_mbid_missed": 0,
         "musicbrainz_found": 0,
         "musicbrainz_missed": 0,
+        "listenbrainz_tags_found": 0,
+        "listenbrainz_sim_found": 0,
+        "discogs_found": 0,
+        "discogs_missed": 0,
+        "discogs_api_calls": 0,
     }
 
-    # 1. ReccoBeats Audio Features
+    # Stage 1: ReccoBeats Acoustic Features
     if reccobeats is not None:
         rb_tracks = db.get_tracks_needing_enrichment("reccobeats", ttl, retry_errors)
         if rb_tracks:
@@ -99,61 +112,63 @@ async def enrich_tracks(
                     except Exception:
                         db.upsert_enrichment_status(sid, "reccobeats", "error")
 
-    # 2. Last.fm Tags + Similar Tracks
-    if lastfm is not None and config.env.lastfm_api_key:
-        lfm_tracks = db.get_tracks_needing_enrichment("lastfm", ttl, retry_errors)
-        for row in lfm_tracks:
-            sid = row["spotify_id"]
-            artist = row["artist_name"]
-            norm_name = row["normalized_name"]
-            raw_name = row["name"]
+    # Stage 2A: ListenBrainz Labs MBID Resolution (acrr-lookup -> acr-lookup)
+    if listenbrainz is not None:
+        lb_mbid_tracks = [
+            r
+            for r in db.get_tracks_needing_enrichment(
+                "listenbrainz_mbid", ttl, retry_errors
+            )
+            if not r["recording_mbid"]
+        ]
+        if lb_mbid_tracks:
+            queries = [
+                {
+                    "artist_credit_name": normalize_artist(r["artist_name"]),
+                    "recording_name": r["normalized_name"] or r["name"],
+                    "release_name": normalize_album(r["album_name"] or ""),
+                }
+                for r in lb_mbid_tracks
+            ]
             try:
-                tags = await lastfm.get_track_top_tags(artist, norm_name, stoplist)
-                if not tags and norm_name != raw_name:
-                    tags = await lastfm.get_track_top_tags(artist, raw_name, stoplist)
-                if tags:
-                    db.upsert_track_tags(sid, "lastfm_track", tags)
-
-                if len(tags) < config.enrichment.min_track_tags_before_artist_fallback:
-                    artist_tags = await lastfm.get_artist_top_tags(artist, stoplist)
-                    if artist_tags:
-                        db.upsert_track_tags(sid, "lastfm_artist", artist_tags)
-                else:
-                    artist_tags = []
-
-                similar: list[dict] = []
-                if config.enrichment.enable_lastfm_similar:
-                    similar = await lastfm.get_similar_tracks(artist, norm_name, limit=15)
-                    if similar:
-                        db.upsert_similar_tracks(sid, similar)
-
-                if tags or artist_tags or similar:
-                    db.upsert_enrichment_status(sid, "lastfm", "found")
-                    stats["lastfm_found"] += 1
-                else:
-                    db.upsert_enrichment_status(sid, "lastfm", "not_found")
-                    stats["lastfm_missed"] += 1
+                mbid_hits = await listenbrainz.lookup_mbids_batch(queries)
+                for idx, row in enumerate(lb_mbid_tracks):
+                    sid = row["spotify_id"]
+                    hit = mbid_hits.get(idx)
+                    if hit and hit[0]:
+                        db.update_track_mbids(sid, hit[0], hit[1])
+                        db.upsert_enrichment_status(sid, "listenbrainz_mbid", "found")
+                        stats["listenbrainz_mbid_found"] += 1
+                    else:
+                        db.upsert_enrichment_status(
+                            sid, "listenbrainz_mbid", "not_found"
+                        )
+                        stats["listenbrainz_mbid_missed"] += 1
             except Exception:
-                db.upsert_enrichment_status(sid, "lastfm", "error")
+                for row in lb_mbid_tracks:
+                    db.upsert_enrichment_status(
+                        row["spotify_id"], "listenbrainz_mbid", "error"
+                    )
 
-    # 3. MusicBrainz ISRC Fallback (only when 0 usable tags AND ISRC is present)
-    if musicbrainz is not None and config.enrichment.enable_musicbrainz_fallback:
-        mb_candidates = db.get_tracks_needing_enrichment("musicbrainz", ttl, retry_errors)
+    # Stage 2B: MusicBrainz ISRC Fallback (only when recording_mbid IS NULL and isrc IS NOT NULL)
+    if (
+        musicbrainz is not None
+        and config.enrichment.enable_musicbrainz_isrc_fallback
+    ):
+        mb_candidates = [
+            r
+            for r in db.get_tracks_needing_enrichment("musicbrainz", ttl, retry_errors)
+            if not r["recording_mbid"] and r["isrc"]
+        ]
         for row in mb_candidates:
             sid = row["spotify_id"]
-            isrc = row["isrc"]
-            if not isrc:
-                continue
-            with db.session() as conn:
-                tag_count = conn.execute(
-                    "SELECT COUNT(*) FROM track_tags WHERE spotify_id = ?;", (sid,)
-                ).fetchone()[0]
-            if tag_count > 0:
-                continue
+            isrc = str(row["isrc"])
             try:
-                mb_tags = await musicbrainz.lookup_by_isrc(isrc, stoplist)
-                if mb_tags:
-                    db.upsert_track_tags(sid, "musicbrainz", mb_tags)
+                res = await musicbrainz.lookup_by_isrc(isrc)
+                if res and (res.recording_mbid or res.tags):
+                    db.update_track_mbids(sid, res.recording_mbid, res.artist_mbid)
+                    if res.tags:
+                        db.upsert_track_tags(sid, "mb_isrc", res.tags)
                     db.upsert_enrichment_status(sid, "musicbrainz", "found")
                     stats["musicbrainz_found"] += 1
                 else:
@@ -162,23 +177,189 @@ async def enrich_tracks(
             except Exception:
                 db.upsert_enrichment_status(sid, "musicbrainz", "error")
 
+    # Stage 3: ListenBrainz Labs Bulk Tags & Similarity Graph
+    if listenbrainz is not None:
+        tag_tracks = [
+            r
+            for r in db.get_tracks_needing_enrichment(
+                "listenbrainz_tags", ttl, retry_errors
+            )
+            if r["recording_mbid"]
+        ]
+        if tag_tracks:
+            mbids = list({str(r["recording_mbid"]) for r in tag_tracks})
+            try:
+                tags_by_mbid = await listenbrainz.bulk_tag_lookup(mbids)
+                for row in tag_tracks:
+                    sid = row["spotify_id"]
+                    rec_mbid = str(row["recording_mbid"])
+                    tags = tags_by_mbid.get(rec_mbid, [])
+                    if tags:
+                        db.upsert_track_tags(sid, "lb_bulk_tag", tags)
+                        db.upsert_enrichment_status(sid, "listenbrainz_tags", "found")
+                        stats["listenbrainz_tags_found"] += 1
+                    else:
+                        db.upsert_enrichment_status(
+                            sid, "listenbrainz_tags", "not_found"
+                        )
+            except Exception:
+                for row in tag_tracks:
+                    db.upsert_enrichment_status(
+                        row["spotify_id"], "listenbrainz_tags", "error"
+                    )
+
+        if config.enrichment.enable_listenbrainz_similarity:
+            sim_tracks = [
+                r
+                for r in db.get_tracks_needing_enrichment(
+                    "listenbrainz_sim", ttl, retry_errors
+                )
+                if r["recording_mbid"] or r["artist_mbid"]
+            ]
+            seen_rec_mbids: dict[str, list[tuple[str, float]]] = {}
+            seen_art_mbids: dict[str, list[tuple[str, float]]] = {}
+            for row in sim_tracks:
+                sid = row["spotify_id"]
+                rec_mbid = row["recording_mbid"]
+                art_mbid = row["artist_mbid"]
+                try:
+                    found_any = False
+                    if rec_mbid:
+                        rec_key = str(rec_mbid)
+                        if rec_key not in seen_rec_mbids:
+                            seen_rec_mbids[rec_key] = (
+                                await listenbrainz.get_similar_recordings(rec_key)
+                            )
+                        rec_sims = seen_rec_mbids[rec_key]
+                        if rec_sims:
+                            db.upsert_similar_recordings(rec_key, rec_sims)
+                            found_any = True
+
+                    if art_mbid:
+                        art_key = str(art_mbid)
+                        if art_key not in seen_art_mbids:
+                            seen_art_mbids[art_key] = (
+                                await listenbrainz.get_similar_artists(art_key)
+                            )
+                        art_sims = seen_art_mbids[art_key]
+                        if art_sims:
+                            db.upsert_similar_artists(art_key, art_sims)
+                            found_any = True
+
+                    if found_any:
+                        db.upsert_enrichment_status(sid, "listenbrainz_sim", "found")
+                        stats["listenbrainz_sim_found"] += 1
+                    else:
+                        db.upsert_enrichment_status(
+                            sid, "listenbrainz_sim", "not_found"
+                        )
+                except Exception:
+                    db.upsert_enrichment_status(sid, "listenbrainz_sim", "error")
+
+    # Stage 4: Discogs Genres, Styles & Label (deduplicated per album)
+    if (
+        discogs is not None
+        and config.enrichment.enable_discogs_enrichment
+        and config.env.discogs_token
+    ):
+        discogs_tracks = db.get_tracks_needing_enrichment("discogs", ttl, retry_errors)
+        for row in discogs_tracks:
+            sid = row["spotify_id"]
+            artist_clean = normalize_artist(row["artist_name"])
+            album_clean = (
+                normalize_album(row["album_name"]) if row["album_name"] else ""
+            )
+            artist_norm = normalize_for_cache_key(artist_clean)
+            album_norm = normalize_for_cache_key(
+                album_clean or row["normalized_name"] or row["name"]
+            )
+
+            cached = db.get_discogs_album_cache(
+                artist_norm, album_norm, negative_cache_ttl_days=ttl
+            )
+            if cached is None:
+                try:
+                    stats["discogs_api_calls"] += 1
+                    meta = await discogs.search_release(
+                        artist=artist_clean,
+                        album=album_clean or None,
+                        track_name=row["normalized_name"] or row["name"],
+                    )
+                    if meta:
+                        db.upsert_discogs_album_cache(
+                            artist_norm=artist_norm,
+                            album_norm=album_norm,
+                            discogs_id=meta.discogs_id,
+                            genres=meta.genres,
+                            styles=meta.styles,
+                            label=meta.label,
+                            status="found",
+                        )
+                    else:
+                        db.upsert_discogs_album_cache(
+                            artist_norm=artist_norm,
+                            album_norm=album_norm,
+                            discogs_id=None,
+                            genres=[],
+                            styles=[],
+                            label=None,
+                            status="not_found",
+                        )
+                    cached = db.get_discogs_album_cache(
+                        artist_norm, album_norm, negative_cache_ttl_days=ttl
+                    )
+                except Exception:
+                    db.upsert_enrichment_status(sid, "discogs", "error")
+                    continue
+
+            if cached is not None and cached["status"] == "found":
+                genres = json.loads(cached["genres_json"] or "[]")
+                styles = json.loads(cached["styles_json"] or "[]")
+                label = cached["label"]
+
+                genre_tags = [
+                    (normalize_tag(g), 0.7) for g in genres if normalize_tag(g)
+                ]
+                style_tags = [
+                    (normalize_tag(s), 1.0) for s in styles if normalize_tag(s)
+                ]
+                if genre_tags:
+                    db.upsert_track_tags(sid, "discogs_genre", genre_tags)
+                if style_tags:
+                    db.upsert_track_tags(sid, "discogs_style", style_tags)
+                if label:
+                    db.update_track_label(sid, label)
+
+                db.upsert_enrichment_status(sid, "discogs", "found")
+                stats["discogs_found"] += 1
+            else:
+                db.upsert_enrichment_status(sid, "discogs", "not_found")
+                stats["discogs_missed"] += 1
+
     return stats
 
 
 async def apply_predictions(
     db: Database,
     spotify: SpotifyClient | None = None,
-    dry_run: bool = False,
+    dry_run: bool = True,
     include_auto: bool = False,
     run_id: str | None = None,
 ) -> dict[str, dict]:
-    """Apply approved (and optionally auto) predictions to Spotify playlists in chunks of 100."""
+    """Apply approved (and optionally auto) predictions to Spotify in chunks of 100.
+
+    Defaults to dry_run=True and filters out tracks already present in playlist_tracks
+    to guarantee no duplicate tracks are ever added to a playlist.
+    """
     target_run = run_id or db.get_latest_run_id()
     if not target_run:
         return {}
 
     rows = db.get_predictions(run_id=target_run)
+    existing_by_playlist: dict[str, set[str]] = {}
+    seen_in_batch: dict[str, set[str]] = {}
     grouped: dict[str, dict] = {}
+
     for r in rows:
         decision = r["user_decision"]
         bucket = r["bucket"]
@@ -189,6 +370,15 @@ async def apply_predictions(
             continue
 
         pid = r["playlist_id"]
+        sid = r["spotify_id"]
+        if pid not in existing_by_playlist:
+            existing_by_playlist[pid] = db.get_playlist_track_ids(pid)
+            seen_in_batch[pid] = set()
+
+        if sid in existing_by_playlist[pid] or sid in seen_in_batch[pid]:
+            continue
+        seen_in_batch[pid].add(sid)
+
         if pid not in grouped:
             grouped[pid] = {
                 "playlist_id": pid,
@@ -197,7 +387,6 @@ async def apply_predictions(
                 "uris": [],
                 "tracks": [],
             }
-        sid = r["spotify_id"]
         grouped[pid]["spotify_ids"].append(sid)
         grouped[pid]["uris"].append(f"spotify:track:{sid}")
         grouped[pid]["tracks"].append(
@@ -214,7 +403,7 @@ async def apply_predictions(
         return grouped
 
     if spotify is None:
-        raise ValueError("SpotifyClient is required for live apply (non-dry-run).")
+        raise ValueError("SpotifyClient is required for live apply (--no-dry-run).")
     if not spotify.has_valid_token():
         await spotify.authenticate_interactive()
 

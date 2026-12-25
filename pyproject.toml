@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spotify-classifier"
-version = "0.1.0"
-description = "Automatically classify unplaylisted Spotify Liked Songs into user-owned playlists"
+version = "0.2.0"
+description = "Classify unplaylisted Spotify Liked Songs into user-owned playlists using 100% free APIs"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
@@ -37,3 +37,4 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

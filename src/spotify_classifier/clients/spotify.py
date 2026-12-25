@@ -1,4 +1,4 @@
-"""Spotify Web API client with OAuth 2.0 PKCE and Feb 2026 /items schema."""
+"""Spotify Web API client with OAuth 2.0 PKCE, tenacity retries, and Feb 2026 /items schema."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from tenacity import (
+    AsyncRetrying,
+    RetryCallState,
+    retry_if_exception_type,
+    stop_after_attempt,
+)
 
 from spotify_classifier.normalize import normalize_title
 
@@ -35,9 +41,28 @@ REQUIRED_SCOPES = [
 DEFAULT_TOKEN_PATH = Path.home() / ".config" / "spotify-classifier" / "token.json"
 
 
+class RetryableSpotifyError(Exception):
+    """Transient Spotify HTTP error (429 or 5xx) suitable for tenacity retry."""
+
+    def __init__(self, status_code: int, retry_after: float | None = None) -> None:
+        self.status_code = status_code
+        self.retry_after = retry_after
+        super().__init__(f"Transient Spotify HTTP {status_code}")
+
+
+def _wait_retry_after_or_exponential(retry_state: RetryCallState) -> float:
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    if isinstance(exc, RetryableSpotifyError) and exc.retry_after is not None:
+        return max(0.0, exc.retry_after)
+    attempt = max(1, retry_state.attempt_number)
+    return float(min(30.0, 0.5 * (2 ** (attempt - 1))))
+
+
 def generate_pkce_pair() -> tuple[str, str]:
     """Generate a (code_verifier, code_challenge) pair for OAuth 2.0 PKCE."""
-    verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).decode("ascii").rstrip("=")
+    verifier = (
+        base64.urlsafe_b64encode(secrets.token_bytes(64)).decode("ascii").rstrip("=")
+    )
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
     return verifier, challenge
@@ -63,7 +88,11 @@ def build_authorize_url(
     return f"{SPOTIFY_AUTH_URL}?{urllib.parse.urlencode(params)}"
 
 
-def parse_track_item(item: dict[str, Any], added_at: str | None = None, is_liked: int = 0) -> dict[str, Any] | None:
+def parse_track_item(
+    item: dict[str, Any] | None,
+    added_at: str | None = None,
+    is_liked: int = 0,
+) -> dict[str, Any] | None:
     """Parse a Spotify track object into a DB-ready dict.
 
     Returns None for non-track items (episodes, local files without IDs, or null items).
@@ -74,22 +103,26 @@ def parse_track_item(item: dict[str, Any], added_at: str | None = None, is_liked
     if not spotify_id or item.get("is_local"):
         return None
 
-    name = item.get("name") or ""
+    name = str(item.get("name") or "")
     artists = item.get("artists") or []
     primary_artist = artists[0] if artists else {}
-    artist_id = primary_artist.get("id") or "unknown"
-    artist_name = primary_artist.get("name") or "Unknown Artist"
+    artist_id = str(primary_artist.get("id") or "unknown")
+    artist_name = str(primary_artist.get("name") or "Unknown Artist")
 
     album = item.get("album") or {}
     album_name = album.get("name")
-    release_date = album.get("release_date") or ""
-    release_year = int(release_date[:4]) if len(release_date) >= 4 and release_date[:4].isdigit() else None
+    release_date = str(album.get("release_date") or "")
+    release_year = (
+        int(release_date[:4])
+        if len(release_date) >= 4 and release_date[:4].isdigit()
+        else None
+    )
 
     external_ids = item.get("external_ids") or {}
     isrc = external_ids.get("isrc")
 
     return {
-        "spotify_id": spotify_id,
+        "spotify_id": str(spotify_id),
         "name": name,
         "normalized_name": normalize_title(name),
         "artist_id": artist_id,
@@ -133,7 +166,9 @@ class _OAuthCallbackHandler(http.server.BaseHTTPRequestHandler):
             _OAuthCallbackHandler.auth_code = code
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b"Spotify authorization successful! You may close this window.")
+            self.wfile.write(
+                b"Spotify authorization successful! You may close this window."
+            )
         else:
             self.send_response(400)
             self.end_headers()
@@ -144,7 +179,7 @@ class _OAuthCallbackHandler(http.server.BaseHTTPRequestHandler):
 
 
 class SpotifyClient:
-    """Async Spotify Web API client with PKCE auth and automatic token refresh."""
+    """Async Spotify Web API client with PKCE auth, token refresh, and tenacity retries."""
 
     def __init__(
         self,
@@ -152,12 +187,14 @@ class SpotifyClient:
         redirect_uri: str = "http://127.0.0.1:8888/callback",
         token_path: Path | None = None,
         http_client: httpx.AsyncClient | None = None,
-        user_agent: str = "SpotifyClassifier/0.1.0",
+        user_agent: str = "SpotifyClassifier/0.2.0",
+        max_retries: int = 5,
     ) -> None:
         self.client_id = client_id
         self.redirect_uri = redirect_uri
         self.token_path = token_path or DEFAULT_TOKEN_PATH
         self.user_agent = user_agent
+        self.max_retries = max_retries
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=30.0)
         self._token_data: dict[str, Any] = {}
@@ -173,7 +210,9 @@ class SpotifyClient:
     def _load_token(self) -> None:
         if self.token_path.exists():
             try:
-                self._token_data = json.loads(self.token_path.read_text(encoding="utf-8"))
+                self._token_data = json.loads(
+                    self.token_path.read_text(encoding="utf-8")
+                )
             except (json.JSONDecodeError, OSError):
                 self._token_data = {}
 
@@ -182,7 +221,8 @@ class SpotifyClient:
         expires_in = int(data.get("expires_in", 3600))
         stored = {
             "access_token": data["access_token"],
-            "refresh_token": data.get("refresh_token") or self._token_data.get("refresh_token"),
+            "refresh_token": data.get("refresh_token")
+            or self._token_data.get("refresh_token"),
             "token_type": data.get("token_type", "Bearer"),
             "scope": data.get("scope", ""),
             "expires_at": time.time() + expires_in - 60,
@@ -220,7 +260,9 @@ class SpotifyClient:
     async def refresh_access_token(self) -> str:
         refresh_token = self._token_data.get("refresh_token")
         if not refresh_token:
-            raise RuntimeError("No refresh token available. Run authentication first.")
+            raise RuntimeError(
+                "No refresh token available. Run 'spotify-classifier sync' to authenticate."
+            )
         resp = await self._client.post(
             SPOTIFY_TOKEN_URL,
             data={
@@ -233,14 +275,16 @@ class SpotifyClient:
         resp.raise_for_status()
         data = resp.json()
         self._save_token(data)
-        return self._token_data["access_token"]
+        return str(self._token_data["access_token"])
 
     async def ensure_access_token(self) -> str:
         if not self._token_data.get("access_token"):
-            raise RuntimeError("Not authenticated with Spotify. Run 'spotify-classifier sync' to authenticate.")
+            raise RuntimeError(
+                "Not authenticated with Spotify. Run 'spotify-classifier sync' to authenticate."
+            )
         if time.time() >= float(self._token_data.get("expires_at", 0)):
             return await self.refresh_access_token()
-        return self._token_data["access_token"]
+        return str(self._token_data["access_token"])
 
     async def authenticate_interactive(self) -> None:
         """Run local PKCE browser OAuth flow and persist refresh token."""
@@ -270,7 +314,9 @@ class SpotifyClient:
                     break
                 await asyncio.sleep(0.25)
             if _OAuthCallbackHandler.auth_error:
-                raise RuntimeError(f"Spotify OAuth error: {_OAuthCallbackHandler.auth_error}")
+                raise RuntimeError(
+                    f"Spotify OAuth error: {_OAuthCallbackHandler.auth_error}"
+                )
             if not _OAuthCallbackHandler.auth_code:
                 raise TimeoutError("Timed out waiting for Spotify OAuth callback.")
             await self.exchange_code(_OAuthCallbackHandler.auth_code, verifier)
@@ -284,39 +330,49 @@ class SpotifyClient:
         path: str,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
-        max_retries: int = 4,
     ) -> dict[str, Any]:
         url = path if path.startswith("http") else f"{SPOTIFY_API_BASE}{path}"
         refreshed = False
 
-        for attempt in range(max_retries + 1):
-            token = await self.ensure_access_token()
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "User-Agent": self.user_agent,
-            }
-            resp = await self._client.request(
-                method, url, params=params, json=json_body, headers=headers
-            )
+        async for attempt in AsyncRetrying(
+            retry=retry_if_exception_type(RetryableSpotifyError),
+            wait=_wait_retry_after_or_exponential,
+            stop=stop_after_attempt(self.max_retries),
+            reraise=True,
+        ):
+            with attempt:
+                token = await self.ensure_access_token()
+                headers = {
+                    "Authorization": f"Bearer {token}",
+                    "User-Agent": self.user_agent,
+                }
+                resp = await self._client.request(
+                    method, url, params=params, json=json_body, headers=headers
+                )
 
-            if resp.status_code == 401 and not refreshed and self._token_data.get("refresh_token"):
-                refreshed = True
-                await self.refresh_access_token()
-                continue
+                if (
+                    resp.status_code == 401
+                    and not refreshed
+                    and self._token_data.get("refresh_token")
+                ):
+                    refreshed = True
+                    await self.refresh_access_token()
+                    raise RetryableSpotifyError(401, retry_after=0.0)
 
-            if resp.status_code == 429:
-                retry_after = float(resp.headers.get("Retry-After", 1.0))
-                await asyncio.sleep(retry_after)
-                continue
+                if resp.status_code == 429:
+                    retry_after_raw = resp.headers.get("Retry-After")
+                    retry_after = (
+                        float(retry_after_raw) if retry_after_raw is not None else None
+                    )
+                    raise RetryableSpotifyError(429, retry_after=retry_after)
 
-            if resp.status_code >= 500 and attempt < max_retries:
-                await asyncio.sleep(2**attempt)
-                continue
+                if resp.status_code >= 500:
+                    raise RetryableSpotifyError(resp.status_code)
 
-            resp.raise_for_status()
-            return resp.json() if resp.content else {}
+                resp.raise_for_status()
+                return resp.json() if resp.content else {}
 
-        raise RuntimeError(f"Spotify API request failed after retries: {method} {url}")
+        raise RuntimeError(f"Spotify API request failed: {method} {url}")
 
     async def get_liked_tracks(self) -> list[dict[str, Any]]:
         """Fetch all user Liked Songs via GET /v1/me/tracks."""
@@ -330,7 +386,9 @@ class SpotifyClient:
             items = data.get("items") or []
             for entry in items:
                 parsed = parse_track_item(
-                    entry.get("track"), added_at=entry.get("added_at"), is_liked=1
+                    entry.get("track"),
+                    added_at=entry.get("added_at"),
+                    is_liked=1,
                 )
                 if parsed:
                     tracks.append(parsed)
@@ -354,8 +412,8 @@ class SpotifyClient:
                     continue
                 playlists.append(
                     {
-                        "playlist_id": p["id"],
-                        "name": p.get("name") or "",
+                        "playlist_id": str(p["id"]),
+                        "name": str(p.get("name") or ""),
                         "description": p.get("description"),
                         "snapshot_id": p.get("snapshot_id"),
                     }
@@ -366,7 +424,7 @@ class SpotifyClient:
         return playlists
 
     async def get_playlist_items(self, playlist_id: str) -> list[dict[str, Any]]:
-        """Fetch playlist items via Feb 2026 GET /v1/playlists/{id}/items schema."""
+        """Fetch playlist items via Post-Feb 2026 GET /v1/playlists/{id}/items schema."""
         tracks: list[dict[str, Any]] = []
         offset = 0
         limit = 100
@@ -378,7 +436,7 @@ class SpotifyClient:
             )
             items = data.get("items") or []
             for entry in items:
-                # Feb 2026 schema uses items[].item (never deprecated tracks[].track)
+                # Feb 2026 schema: items[].item (NOT deprecated tracks[].track)
                 item_obj = entry.get("item")
                 parsed = parse_track_item(
                     item_obj, added_at=entry.get("added_at"), is_liked=0
@@ -393,7 +451,7 @@ class SpotifyClient:
     async def add_items_to_playlist(
         self, playlist_id: str, track_uris: list[str]
     ) -> list[dict[str, Any]]:
-        """Add track URIs to a playlist in chunks of 100 via POST /v1/playlists/{id}/items."""
+        """Add track URIs in chunks of 100 via POST /v1/playlists/{id}/items."""
         responses: list[dict[str, Any]] = []
         for i in range(0, len(track_uris), 100):
             chunk = track_uris[i : i + 100]
