@@ -117,6 +117,9 @@ def enrich(
     cfg, db = _load(config_path, env_file)
     rl = cfg.enrichment.rate_limits
 
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
+
     async def _run() -> dict[str, int]:
         async with (
             ReccoBeatsClient(
@@ -145,10 +148,10 @@ def enrich(
                 discogs=dc,
                 retry_errors=retry_errors,
                 limit=limit,
+                on_progress=_log,
             )
 
-    with console.status("[bold green]Enriching track metadata...[/bold green]"):
-        stats = asyncio.run(_run())
+    stats = asyncio.run(_run())
 
     table = Table(title="Enrichment Summary")
     table.add_column("Metric", style="cyan")

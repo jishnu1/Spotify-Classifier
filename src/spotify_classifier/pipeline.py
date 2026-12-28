@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Callable
 
@@ -83,13 +84,18 @@ async def enrich_tracks(
     discogs: DiscogsClient | None = None,
     retry_errors: bool = False,
     limit: int | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    allowed_ids: set[str] | None = None,
 ) -> dict[str, int]:
     """Run deterministic 4-stage enrichment waterfall with SQLite caching."""
     db.init_schema()
     ttl = config.enrichment.negative_cache_ttl_days
 
-    allowed_ids: set[str] | None = None
-    if limit is not None:
+    def _log(msg: str) -> None:
+        if on_progress is not None:
+            on_progress(msg)
+
+    if allowed_ids is None and limit is not None:
         with db.session() as conn:
             rows = conn.execute(
                 "SELECT spotify_id FROM tracks ORDER BY added_at DESC, spotify_id ASC LIMIT ?",
@@ -115,203 +121,250 @@ async def enrich_tracks(
         "discogs_api_calls": 0,
     }
 
-    # Stage 1: ReccoBeats Acoustic Features
-    if reccobeats is not None:
+    async def _run_reccobeats() -> None:
+        if reccobeats is None:
+            return
         rb_tracks = _filter_limit(
             db.get_tracks_needing_enrichment("reccobeats", ttl, retry_errors)
         )
-        if rb_tracks:
-            sp_ids = [r["spotify_id"] for r in rb_tracks]
-            batch_failed = False
-            try:
-                id_map = await reccobeats.map_tracks_batch(sp_ids)
-            except Exception:
-                batch_failed = True
-                for sid in sp_ids:
-                    db.upsert_enrichment_status(sid, "reccobeats", "error")
-                id_map = {}
+        if not rb_tracks:
+            return
+        _log(f"[Stage 1/4] ReccoBeats: checking {len(rb_tracks)} tracks...")
+        sp_ids = [r["spotify_id"] for r in rb_tracks]
+        try:
+            id_map = await reccobeats.map_tracks_batch(sp_ids)
+        except Exception as exc:
+            _log(f"  ReccoBeats batch error: {type(exc).__name__}: {exc}")
+            for sid in sp_ids:
+                db.upsert_enrichment_status(sid, "reccobeats", "error")
+            return
 
-            if not batch_failed:
-                for sid in sp_ids:
-                    rb_id = id_map.get(sid)
-                    if not rb_id:
+        for idx, sid in enumerate(sp_ids, 1):
+            rb_id = id_map.get(sid)
+            if not rb_id:
+                db.upsert_enrichment_status(sid, "reccobeats", "not_found")
+                stats["reccobeats_missed"] += 1
+            else:
+                try:
+                    feats = await reccobeats.get_audio_features(rb_id)
+                    if feats:
+                        db.upsert_audio_features([{"spotify_id": sid, **feats}])
+                        db.upsert_enrichment_status(sid, "reccobeats", "found")
+                        stats["reccobeats_found"] += 1
+                    else:
                         db.upsert_enrichment_status(sid, "reccobeats", "not_found")
                         stats["reccobeats_missed"] += 1
-                        continue
-                    try:
-                        feats = await reccobeats.get_audio_features(rb_id)
-                        if feats:
-                            db.upsert_audio_features([{"spotify_id": sid, **feats}])
-                            db.upsert_enrichment_status(sid, "reccobeats", "found")
-                            stats["reccobeats_found"] += 1
-                        else:
-                            db.upsert_enrichment_status(sid, "reccobeats", "not_found")
-                            stats["reccobeats_missed"] += 1
-                    except Exception:
-                        db.upsert_enrichment_status(sid, "reccobeats", "error")
-
-    # Stage 2A: ListenBrainz Labs MBID Resolution (acrr-lookup -> acr-lookup)
-    if listenbrainz is not None:
-        lb_mbid_tracks = [
-            r
-            for r in _filter_limit(
-                db.get_tracks_needing_enrichment(
-                    "listenbrainz_mbid", ttl, retry_errors
+                except Exception:
+                    db.upsert_enrichment_status(sid, "reccobeats", "error")
+            if idx % 25 == 0 or idx == len(sp_ids):
+                _log(
+                    f"  ReccoBeats: {idx}/{len(sp_ids)} "
+                    f"(found={stats['reccobeats_found']}, missed={stats['reccobeats_missed']})"
                 )
-            )
-            if not r["recording_mbid"]
-        ]
-        if lb_mbid_tracks:
-            queries = [
-                {
-                    "artist_credit_name": normalize_artist(r["artist_name"]),
-                    "recording_name": r["normalized_name"] or r["name"],
-                    "release_name": normalize_album(r["album_name"] or ""),
-                }
-                for r in lb_mbid_tracks
-            ]
-            try:
-                mbid_hits = await listenbrainz.lookup_mbids_batch(queries)
-                for idx, row in enumerate(lb_mbid_tracks):
-                    sid = row["spotify_id"]
-                    hit = mbid_hits.get(idx)
-                    if hit and hit[0]:
-                        db.update_track_mbids(sid, hit[0], hit[1])
-                        db.upsert_enrichment_status(sid, "listenbrainz_mbid", "found")
-                        stats["listenbrainz_mbid_found"] += 1
-                    else:
-                        db.upsert_enrichment_status(
-                            sid, "listenbrainz_mbid", "not_found"
-                        )
-                        stats["listenbrainz_mbid_missed"] += 1
-            except Exception:
-                for row in lb_mbid_tracks:
-                    db.upsert_enrichment_status(
-                        row["spotify_id"], "listenbrainz_mbid", "error"
-                    )
 
-    # Stage 2B: MusicBrainz ISRC Fallback (only when recording_mbid IS NULL and isrc IS NOT NULL)
-    if (
-        musicbrainz is not None
-        and config.enrichment.enable_musicbrainz_isrc_fallback
-    ):
-        mb_candidates = [
-            r
-            for r in _filter_limit(
-                db.get_tracks_needing_enrichment("musicbrainz", ttl, retry_errors)
-            )
-            if not r["recording_mbid"] and r["isrc"]
-        ]
-        for row in mb_candidates:
-            sid = row["spotify_id"]
-            isrc = str(row["isrc"])
-            try:
-                res = await musicbrainz.lookup_by_isrc(isrc)
-                if res and (res.recording_mbid or res.tags):
-                    db.update_track_mbids(sid, res.recording_mbid, res.artist_mbid)
-                    if res.tags:
-                        db.upsert_track_tags(sid, "mb_isrc", res.tags)
-                    db.upsert_enrichment_status(sid, "musicbrainz", "found")
-                    stats["musicbrainz_found"] += 1
-                else:
-                    db.upsert_enrichment_status(sid, "musicbrainz", "not_found")
-                    stats["musicbrainz_missed"] += 1
-            except Exception:
-                db.upsert_enrichment_status(sid, "musicbrainz", "error")
-
-    # Stage 3: ListenBrainz Labs Bulk Tags & Similarity Graph
-    if listenbrainz is not None:
-        tag_tracks = [
-            r
-            for r in _filter_limit(
-                db.get_tracks_needing_enrichment(
-                    "listenbrainz_tags", ttl, retry_errors
-                )
-            )
-            if r["recording_mbid"]
-        ]
-        if tag_tracks:
-            mbids = list({str(r["recording_mbid"]) for r in tag_tracks})
-            try:
-                tags_by_mbid = await listenbrainz.bulk_tag_lookup(mbids)
-                for row in tag_tracks:
-                    sid = row["spotify_id"]
-                    rec_mbid = str(row["recording_mbid"])
-                    tags = tags_by_mbid.get(rec_mbid, [])
-                    if tags:
-                        db.upsert_track_tags(sid, "lb_bulk_tag", tags)
-                        db.upsert_enrichment_status(sid, "listenbrainz_tags", "found")
-                        stats["listenbrainz_tags_found"] += 1
-                    else:
-                        db.upsert_enrichment_status(
-                            sid, "listenbrainz_tags", "not_found"
-                        )
-            except Exception:
-                for row in tag_tracks:
-                    db.upsert_enrichment_status(
-                        row["spotify_id"], "listenbrainz_tags", "error"
-                    )
-
-        if config.enrichment.enable_listenbrainz_similarity:
-            sim_tracks = [
+    async def _run_mbid_chain() -> None:
+        # Stage 2A: ListenBrainz Labs MBID Resolution (acrr-lookup -> acr-lookup)
+        if listenbrainz is not None:
+            lb_mbid_tracks = [
                 r
                 for r in _filter_limit(
                     db.get_tracks_needing_enrichment(
-                        "listenbrainz_sim", ttl, retry_errors
+                        "listenbrainz_mbid", ttl, retry_errors
                     )
                 )
-                if r["recording_mbid"] or r["artist_mbid"]
+                if not r["recording_mbid"]
             ]
-            seen_rec_mbids: dict[str, list[tuple[str, float]]] = {}
-            seen_art_mbids: dict[str, list[tuple[str, float]]] = {}
-            for row in sim_tracks:
-                sid = row["spotify_id"]
-                rec_mbid = row["recording_mbid"]
-                art_mbid = row["artist_mbid"]
+            if lb_mbid_tracks:
+                _log(
+                    f"[Stage 2A/4] ListenBrainz MBID lookup: {len(lb_mbid_tracks)} tracks..."
+                )
+                queries = [
+                    {
+                        "artist_credit_name": normalize_artist(r["artist_name"]),
+                        "recording_name": r["normalized_name"] or r["name"],
+                        "release_name": normalize_album(r["album_name"] or ""),
+                    }
+                    for r in lb_mbid_tracks
+                ]
                 try:
-                    found_any = False
-                    if rec_mbid:
-                        rec_key = str(rec_mbid)
-                        if rec_key not in seen_rec_mbids:
-                            seen_rec_mbids[rec_key] = (
-                                await listenbrainz.get_similar_recordings(rec_key)
+                    mbid_hits = await listenbrainz.lookup_mbids_batch(queries)
+                    for idx, row in enumerate(lb_mbid_tracks):
+                        sid = row["spotify_id"]
+                        hit = mbid_hits.get(idx)
+                        if hit and hit[0]:
+                            db.update_track_mbids(sid, hit[0], hit[1])
+                            db.upsert_enrichment_status(sid, "listenbrainz_mbid", "found")
+                            stats["listenbrainz_mbid_found"] += 1
+                        else:
+                            db.upsert_enrichment_status(
+                                sid, "listenbrainz_mbid", "not_found"
                             )
-                        rec_sims = seen_rec_mbids[rec_key]
-                        if rec_sims:
-                            db.upsert_similar_recordings(rec_key, rec_sims)
-                            found_any = True
-
-                    if art_mbid:
-                        art_key = str(art_mbid)
-                        if art_key not in seen_art_mbids:
-                            seen_art_mbids[art_key] = (
-                                await listenbrainz.get_similar_artists(art_key)
-                            )
-                        art_sims = seen_art_mbids[art_key]
-                        if art_sims:
-                            db.upsert_similar_artists(art_key, art_sims)
-                            found_any = True
-
-                    if found_any:
-                        db.upsert_enrichment_status(sid, "listenbrainz_sim", "found")
-                        stats["listenbrainz_sim_found"] += 1
-                    else:
+                            stats["listenbrainz_mbid_missed"] += 1
+                except Exception as exc:
+                    _log(f"  ListenBrainz MBID error: {type(exc).__name__}: {exc}")
+                    for row in lb_mbid_tracks:
                         db.upsert_enrichment_status(
-                            sid, "listenbrainz_sim", "not_found"
+                            row["spotify_id"], "listenbrainz_mbid", "error"
                         )
-                except Exception:
-                    db.upsert_enrichment_status(sid, "listenbrainz_sim", "error")
+                _log(
+                    f"  ListenBrainz MBID done: found={stats['listenbrainz_mbid_found']}, "
+                    f"missed={stats['listenbrainz_mbid_missed']}"
+                )
 
-    # Stage 4: Discogs Genres, Styles & Label (deduplicated per album)
-    if (
-        discogs is not None
-        and config.enrichment.enable_discogs_enrichment
-        and config.env.discogs_token
-    ):
+        # Stage 2B: MusicBrainz ISRC Fallback (only when recording_mbid IS NULL and isrc IS NOT NULL)
+        if (
+            musicbrainz is not None
+            and config.enrichment.enable_musicbrainz_isrc_fallback
+        ):
+            mb_candidates = [
+                r
+                for r in _filter_limit(
+                    db.get_tracks_needing_enrichment("musicbrainz", ttl, retry_errors)
+                )
+                if not r["recording_mbid"] and r["isrc"]
+            ]
+            if mb_candidates:
+                _log(
+                    f"[Stage 2B/4] MusicBrainz ISRC fallback: {len(mb_candidates)} tracks (~1 req/sec)..."
+                )
+            for idx, row in enumerate(mb_candidates, 1):
+                sid = row["spotify_id"]
+                isrc = str(row["isrc"])
+                try:
+                    res = await musicbrainz.lookup_by_isrc(isrc)
+                    if res and (res.recording_mbid or res.tags):
+                        db.update_track_mbids(sid, res.recording_mbid, res.artist_mbid)
+                        if res.tags:
+                            db.upsert_track_tags(sid, "mb_isrc", res.tags)
+                        db.upsert_enrichment_status(sid, "musicbrainz", "found")
+                        stats["musicbrainz_found"] += 1
+                    else:
+                        db.upsert_enrichment_status(sid, "musicbrainz", "not_found")
+                        stats["musicbrainz_missed"] += 1
+                except Exception:
+                    db.upsert_enrichment_status(sid, "musicbrainz", "error")
+                if idx % 20 == 0 or idx == len(mb_candidates):
+                    _log(
+                        f"  MusicBrainz: {idx}/{len(mb_candidates)} "
+                        f"(found={stats['musicbrainz_found']}, missed={stats['musicbrainz_missed']})"
+                    )
+
+        # Stage 3: ListenBrainz Labs Bulk Tags & Similarity Graph
+        if listenbrainz is not None:
+            tag_tracks = [
+                r
+                for r in _filter_limit(
+                    db.get_tracks_needing_enrichment(
+                        "listenbrainz_tags", ttl, retry_errors
+                    )
+                )
+                if r["recording_mbid"]
+            ]
+            if tag_tracks:
+                _log(f"[Stage 3A/4] ListenBrainz bulk tags: {len(tag_tracks)} tracks...")
+                mbids = list({str(r["recording_mbid"]) for r in tag_tracks})
+                try:
+                    tags_by_mbid = await listenbrainz.bulk_tag_lookup(mbids)
+                    for row in tag_tracks:
+                        sid = row["spotify_id"]
+                        rec_mbid = str(row["recording_mbid"])
+                        tags = tags_by_mbid.get(rec_mbid, [])
+                        if tags:
+                            db.upsert_track_tags(sid, "lb_bulk_tag", tags)
+                            db.upsert_enrichment_status(sid, "listenbrainz_tags", "found")
+                            stats["listenbrainz_tags_found"] += 1
+                        else:
+                            db.upsert_enrichment_status(
+                                sid, "listenbrainz_tags", "not_found"
+                            )
+                except Exception:
+                    for row in tag_tracks:
+                        db.upsert_enrichment_status(
+                            row["spotify_id"], "listenbrainz_tags", "error"
+                        )
+
+            if config.enrichment.enable_listenbrainz_similarity:
+                sim_tracks = [
+                    r
+                    for r in _filter_limit(
+                        db.get_tracks_needing_enrichment(
+                            "listenbrainz_sim", ttl, retry_errors
+                        )
+                    )
+                    if r["recording_mbid"] or r["artist_mbid"]
+                ]
+                if sim_tracks:
+                    _log(
+                        f"[Stage 3B/4] ListenBrainz similarity: {len(sim_tracks)} tracks..."
+                    )
+                seen_rec_mbids: dict[str, bool] = {}
+                seen_art_mbids: dict[str, bool] = {}
+                for idx, row in enumerate(sim_tracks, 1):
+                    sid = row["spotify_id"]
+                    rec_mbid = row["recording_mbid"]
+                    art_mbid = row["artist_mbid"]
+                    try:
+                        found_any = False
+                        if rec_mbid:
+                            rec_key = str(rec_mbid)
+                            if rec_key not in seen_rec_mbids:
+                                if db.has_similar_recording(rec_key):
+                                    seen_rec_mbids[rec_key] = True
+                                else:
+                                    rec_sims = (
+                                        await listenbrainz.get_similar_recordings(rec_key)
+                                    )
+                                    if rec_sims:
+                                        db.upsert_similar_recordings(rec_key, rec_sims)
+                                    seen_rec_mbids[rec_key] = bool(rec_sims)
+                            if seen_rec_mbids[rec_key]:
+                                found_any = True
+
+                        if art_mbid:
+                            art_key = str(art_mbid)
+                            if art_key not in seen_art_mbids:
+                                if db.has_similar_artist(art_key):
+                                    seen_art_mbids[art_key] = True
+                                else:
+                                    art_sims = await listenbrainz.get_similar_artists(
+                                        art_key
+                                    )
+                                    if art_sims:
+                                        db.upsert_similar_artists(art_key, art_sims)
+                                    seen_art_mbids[art_key] = bool(art_sims)
+                            if seen_art_mbids[art_key]:
+                                found_any = True
+
+                        if found_any:
+                            db.upsert_enrichment_status(sid, "listenbrainz_sim", "found")
+                            stats["listenbrainz_sim_found"] += 1
+                        else:
+                            db.upsert_enrichment_status(
+                                sid, "listenbrainz_sim", "not_found"
+                            )
+                    except Exception:
+                        db.upsert_enrichment_status(sid, "listenbrainz_sim", "error")
+                    if idx % 20 == 0 or idx == len(sim_tracks):
+                        _log(
+                            f"  ListenBrainz sim: {idx}/{len(sim_tracks)} "
+                            f"(found={stats['listenbrainz_sim_found']})"
+                        )
+
+    async def _run_discogs() -> None:
+        if not (
+            discogs is not None
+            and config.enrichment.enable_discogs_enrichment
+            and config.env.discogs_token
+        ):
+            return
         discogs_tracks = _filter_limit(
             db.get_tracks_needing_enrichment("discogs", ttl, retry_errors)
         )
-        for row in discogs_tracks:
+        if discogs_tracks:
+            _log(
+                f"[Stage 4/4] Discogs enrichment: {len(discogs_tracks)} tracks (~55 req/min)..."
+            )
+        for idx, row in enumerate(discogs_tracks, 1):
             sid = row["spotify_id"]
             artist_clean = normalize_artist(row["artist_name"])
             album_clean = (
@@ -383,6 +436,14 @@ async def enrich_tracks(
             else:
                 db.upsert_enrichment_status(sid, "discogs", "not_found")
                 stats["discogs_missed"] += 1
+            if idx % 20 == 0 or idx == len(discogs_tracks):
+                _log(
+                    f"  Discogs: {idx}/{len(discogs_tracks)} "
+                    f"(found={stats['discogs_found']}, missed={stats['discogs_missed']}, "
+                    f"api_calls={stats['discogs_api_calls']})"
+                )
+
+    await asyncio.gather(_run_reccobeats(), _run_mbid_chain(), _run_discogs())
 
     return stats
 

@@ -418,6 +418,22 @@ class Database:
         with self.session() as conn:
             conn.executemany(sql, rows)
 
+    def has_similar_recording(self, recording_mbid: str) -> bool:
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM similar_recordings WHERE recording_mbid = ? LIMIT 1",
+                (recording_mbid,),
+            ).fetchone()
+            return row is not None
+
+    def has_similar_artist(self, artist_mbid: str) -> bool:
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM similar_artists WHERE artist_mbid = ? LIMIT 1",
+                (artist_mbid,),
+            ).fetchone()
+            return row is not None
+
     def get_discogs_album_cache(
         self,
         artist_norm: str,
