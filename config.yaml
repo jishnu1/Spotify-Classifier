@@ -2,7 +2,23 @@ database_path: "data/library.db"
 model_path: "data/model_bundle.joblib"
 
 playlists:
-  target_ids: []
+  target_ids:
+    - "6DV6w0NNmg7NNayM8nJo4F" # ❄️ Chill
+    - "60rFXxYA4PllYEsIxpf8fM" # 🇪🇦 Foreign
+    - "6p8jKEohaPbpGbuIRBGpdo" # 🇮🇳 Hindi Punjabi
+    - "7yuCZVprf0jIYEr0DhvNse" # 🇰🇷 K-Pop
+    - "0DaCHj4gMvHDuGh0y6Wu30" # 🌀 Trance
+    - "5ZjYnq1rUYnBChfr4Qc2Gz" # 🌞 Vibes
+    - "4Wy9E99UtVUKjzgAoibHjz" # 🎉 Dance
+    - "5uXUkAHpdpYIuMyFP7lps7" # 🎧 Trap
+    - "040bGCxcEFHPhj2KbD2cgF" # 🎩 Indie Pop
+    - "6J4kJmr98J8TEitJbkjaUv" # 🎷 Hip-Hop R&B
+    - "0VkXAkBpbsKJfwWxFAHAK6" # 🎸 Rock
+    - "75yg8pwi5hGXGrabpFpXnO" # 🎹 Synthwave
+    - "04EGQO06tUhmQCMYfy3EPc" # 💈 Pop
+    - "0UhdBG6f7KQdL6ALpu3unx" # 💥 Dubstep Wave
+    - "50uhaQekrKoFyAD8LmbNX7" # 💰 Rap
+    - "5BFEgNuQJqlB4bvA87aeXF" # 🥁 Drumstep
   min_tracks_for_training: 10
   fallback_playlist_id: null
 
