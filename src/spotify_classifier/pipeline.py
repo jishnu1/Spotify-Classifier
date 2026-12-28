@@ -237,11 +237,13 @@ async def enrich_tracks(
                             f"missed={stats['listenbrainz_mbid_missed']})"
                         )
 
-        # Stage 2B: MusicBrainz ISRC Fallback (only when recording_mbid IS NULL and isrc IS NOT NULL)
-        if (
-            musicbrainz is not None
-            and config.enrichment.enable_musicbrainz_isrc_fallback
-        ):
+        async def _run_musicbrainz() -> int:
+            # Stage 2B: MusicBrainz ISRC Fallback (only when recording_mbid IS NULL and isrc IS NOT NULL)
+            if not (
+                musicbrainz is not None
+                and config.enrichment.enable_musicbrainz_isrc_fallback
+            ):
+                return 0
             mb_candidates = [
                 r
                 for r in _filter_limit(
@@ -253,6 +255,7 @@ async def enrich_tracks(
                 _log(
                     f"[Stage 2B/4] MusicBrainz ISRC fallback: {len(mb_candidates)} tracks (~1 req/sec)..."
                 )
+            found_this_run = 0
             for idx, row in enumerate(mb_candidates, 1):
                 sid = row["spotify_id"]
                 isrc = str(row["isrc"])
@@ -264,6 +267,7 @@ async def enrich_tracks(
                             db.upsert_track_tags(sid, "mb_isrc", res.tags)
                         db.upsert_enrichment_status(sid, "musicbrainz", "found")
                         stats["musicbrainz_found"] += 1
+                        found_this_run += 1
                     else:
                         db.upsert_enrichment_status(sid, "musicbrainz", "not_found")
                         stats["musicbrainz_missed"] += 1
@@ -274,9 +278,12 @@ async def enrich_tracks(
                         f"  MusicBrainz: {idx}/{len(mb_candidates)} "
                         f"(found={stats['musicbrainz_found']}, missed={stats['musicbrainz_missed']})"
                     )
+            return found_this_run
 
-        # Stage 3: ListenBrainz Labs Bulk Tags & Similarity Graph
-        if listenbrainz is not None:
+        async def _run_tags_and_sim() -> None:
+            # Stage 3: ListenBrainz Labs Bulk Tags & Similarity Graph
+            if listenbrainz is None:
+                return
             tag_tracks = [
                 r
                 for r in _filter_limit(
@@ -363,7 +370,9 @@ async def enrich_tracks(
                                     seen_rec_mbids[rec_key] = True
                                 else:
                                     rec_sims = (
-                                        await listenbrainz.get_similar_recordings(rec_key)
+                                        await listenbrainz.get_similar_recordings(
+                                            rec_key
+                                        )
                                     )
                                     if rec_sims:
                                         db.upsert_similar_recordings(rec_key, rec_sims)
@@ -400,6 +409,13 @@ async def enrich_tracks(
                             f"  ListenBrainz sim: {idx}/{len(sim_tracks)} "
                             f"(found={stats['listenbrainz_sim_found']})"
                         )
+
+        mb_new_found, _ = await asyncio.gather(_run_musicbrainz(), _run_tags_and_sim())
+        if mb_new_found > 0:
+            _log(
+                f"[Stage 3 follow-up] Checking ListenBrainz tags & sim for {mb_new_found} newly resolved MBIDs..."
+            )
+            await _run_tags_and_sim()
 
     async def _run_discogs() -> None:
         if not (
