@@ -14,7 +14,7 @@ import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from tenacity import (
@@ -189,16 +189,22 @@ class SpotifyClient:
         http_client: httpx.AsyncClient | None = None,
         user_agent: str = "SpotifyClassifier/0.2.0",
         max_retries: int = 5,
+        on_progress: Callable[[str], None] | None = None,
     ) -> None:
         self.client_id = client_id
         self.redirect_uri = redirect_uri
         self.token_path = token_path or DEFAULT_TOKEN_PATH
         self.user_agent = user_agent
         self.max_retries = max_retries
+        self.on_progress = on_progress
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=30.0)
         self._token_data: dict[str, Any] = {}
         self._load_token()
+
+    def _log(self, message: str) -> None:
+        if self.on_progress is not None:
+            self.on_progress(message)
 
     async def __aenter__(self) -> SpotifyClient:
         return self
@@ -364,9 +370,18 @@ class SpotifyClient:
                     retry_after = (
                         float(retry_after_raw) if retry_after_raw is not None else None
                     )
+                    wait_msg = (
+                        f"{retry_after:.1f}s" if retry_after is not None else "backoff"
+                    )
+                    self._log(
+                        f"Spotify 429 rate limit on {method} {path} — waiting {wait_msg}..."
+                    )
                     raise RetryableSpotifyError(429, retry_after=retry_after)
 
                 if resp.status_code >= 500:
+                    self._log(
+                        f"Spotify {resp.status_code} on {method} {path} — retrying..."
+                    )
                     raise RetryableSpotifyError(resp.status_code)
 
                 resp.raise_for_status()
@@ -392,6 +407,11 @@ class SpotifyClient:
                 )
                 if parsed:
                     tracks.append(parsed)
+            total = data.get("total")
+            if total is not None:
+                self._log(f"Fetched liked songs: {offset + len(items)}/{total}")
+            else:
+                self._log(f"Fetched liked songs: {offset + len(items)}")
             if not data.get("next") or len(items) < limit:
                 break
             offset += limit
@@ -443,6 +463,11 @@ class SpotifyClient:
                 )
                 if parsed:
                     tracks.append(parsed)
+            total = data.get("total")
+            if total is not None:
+                self._log(
+                    f"  Playlist {playlist_id}: {offset + len(items)}/{total} items"
+                )
             if not data.get("next") or len(items) < limit:
                 break
             offset += limit

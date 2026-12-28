@@ -207,7 +207,7 @@ class ListenBrainzClient:
     async def get_similar_recordings(
         self,
         recording_mbid: str,
-        algorithm: str = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30",
+        algorithm: str = "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30_top_n_listeners_1000",
     ) -> list[tuple[str, float]]:
         """Query /similar-recordings/json with /mlhd-similar-recordings/json fallback."""
         payload = [{"recording_mbids": [recording_mbid], "algorithm": algorithm}]
@@ -215,7 +215,12 @@ class ListenBrainzClient:
         if not sims:
             sims = await self._query_similar_recordings(
                 "/mlhd-similar-recordings/json",
-                [{"recording_mbids": [recording_mbid]}],
+                [
+                    {
+                        "recording_mbids": [recording_mbid],
+                        "algorithm": "session_based_mlhd_session_300_contribution_5_threshold_15_limit_50_skip_30",
+                    }
+                ],
             )
         return sims
 
@@ -243,7 +248,7 @@ class ListenBrainzClient:
     async def get_similar_artists(
         self,
         artist_mbid: str,
-        algorithm: str = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_skip_30",
+        algorithm: str = "session_based_days_1800_session_300_contribution_3_threshold_10_limit_100_filter_True_skip_30",
     ) -> list[tuple[str, float]]:
         """Query /similar-artists/json for artist similarity graph."""
         payload = [{"artist_mbids": [artist_mbid], "algorithm": algorithm}]

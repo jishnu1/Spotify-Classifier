@@ -40,22 +40,32 @@ def _load(config_path: Path, env_file: Path | None) -> tuple[AppConfig, Database
 
 @app.command()
 def sync(
+    playlists_only: bool = typer.Option(
+        False,
+        "--playlists-only",
+        help="Only sync playlist metadata (IDs and names), skipping liked tracks and playlist items.",
+    ),
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     env_file: Path | None = typer.Option(Path(".env"), "--env"),
 ) -> None:
-    """Authenticate with Spotify (OAuth 2.0 PKCE) and sync Liked Songs + playlists."""
+    """Authenticate with Spotify (OAuth 2.0 PKCE) and sync Liked Songs + target playlists."""
     cfg, db = _load(config_path, env_file)
+
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
 
     async def _run() -> dict[str, int]:
         async with SpotifyClient(
             client_id=cfg.env.spotify_client_id,
             redirect_uri=cfg.env.spotify_redirect_uri,
             user_agent=cfg.env.app_user_agent,
+            on_progress=_log,
         ) as sp:
-            return await sync_library(cfg, db, sp)
+            return await sync_library(
+                cfg, db, sp, playlists_only=playlists_only, on_progress=_log
+            )
 
-    with console.status("[bold green]Syncing Spotify library...[/bold green]"):
-        stats = asyncio.run(_run())
+    stats = asyncio.run(_run())
 
     console.print(
         f"[green]Sync complete:[/green] {stats['liked_tracks']} liked tracks, "
@@ -93,6 +103,13 @@ def enrich(
     retry_errors: bool = typer.Option(
         False, "--retry-errors", help="Retry tracks with previous 'error' status."
     ),
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        "-n",
+        min=1,
+        help="Only enrich the N most recently added tracks (useful for testing).",
+    ),
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     env_file: Path | None = typer.Option(Path(".env"), "--env"),
 ) -> None:
@@ -127,6 +144,7 @@ def enrich(
                 musicbrainz=mb,
                 discogs=dc,
                 retry_errors=retry_errors,
+                limit=limit,
             )
 
     with console.status("[bold green]Enriching track metadata...[/bold green]"):

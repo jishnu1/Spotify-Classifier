@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Callable
 
 from spotify_classifier.clients.discogs import DiscogsClient
 from spotify_classifier.clients.listenbrainz import ListenBrainzClient
@@ -20,31 +21,51 @@ from spotify_classifier.normalize import (
 
 
 async def sync_library(
-    config: AppConfig, db: Database, spotify: SpotifyClient
+    config: AppConfig,
+    db: Database,
+    spotify: SpotifyClient,
+    *,
+    playlists_only: bool = False,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
-    """Sync Liked Songs, user playlists, and playlist items into SQLite."""
+    """Sync Liked Songs, user playlists, and target playlist items into SQLite."""
     db.init_schema()
 
+    def _log(msg: str) -> None:
+        if on_progress is not None:
+            on_progress(msg)
+
     if not spotify.has_valid_token():
+        _log("Opening browser for Spotify OAuth login...")
         await spotify.authenticate_interactive()
 
-    liked_tracks = await spotify.get_liked_tracks()
-    db.upsert_tracks(liked_tracks)
+    liked_tracks: list[dict] = []
+    if not playlists_only:
+        _log("Fetching Liked Songs...")
+        liked_tracks = await spotify.get_liked_tracks()
+        db.upsert_tracks(liked_tracks)
+        _log(f"Saved {len(liked_tracks)} liked tracks.")
 
     target_set = set(config.playlists.target_ids)
+    _log("Fetching playlists...")
     playlists = await spotify.get_user_playlists()
     for p in playlists:
         p["is_target"] = 1 if p["playlist_id"] in target_set else 0
     db.upsert_playlists(playlists)
+    _log(f"Saved {len(playlists)} playlists ({len(target_set)} targeted).")
 
     total_playlist_tracks = 0
-    for p in playlists:
-        pid = p["playlist_id"]
-        items = await spotify.get_playlist_items(pid)
-        if items:
-            db.upsert_tracks(items)
-            db.upsert_playlist_tracks(pid, items)
-            total_playlist_tracks += len(items)
+    if not playlists_only:
+        targets = [p for p in playlists if p["playlist_id"] in target_set]
+        for idx, p in enumerate(targets, 1):
+            pid = p["playlist_id"]
+            _log(f"[{idx}/{len(targets)}] Syncing playlist: {p['name']} ({pid})")
+            items = await spotify.get_playlist_items(pid)
+            if items:
+                db.upsert_tracks(items)
+                db.upsert_playlist_tracks(pid, items)
+                total_playlist_tracks += len(items)
+            _log(f"  Saved {len(items)} tracks from {p['name']}.")
 
     return {
         "liked_tracks": len(liked_tracks),
@@ -61,10 +82,25 @@ async def enrich_tracks(
     musicbrainz: MusicBrainzClient | None = None,
     discogs: DiscogsClient | None = None,
     retry_errors: bool = False,
+    limit: int | None = None,
 ) -> dict[str, int]:
     """Run deterministic 4-stage enrichment waterfall with SQLite caching."""
     db.init_schema()
     ttl = config.enrichment.negative_cache_ttl_days
+
+    allowed_ids: set[str] | None = None
+    if limit is not None:
+        with db.session() as conn:
+            rows = conn.execute(
+                "SELECT spotify_id FROM tracks ORDER BY added_at DESC, spotify_id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            allowed_ids = {str(r["spotify_id"]) for r in rows}
+
+    def _filter_limit(rows: list) -> list:
+        if allowed_ids is None:
+            return rows
+        return [r for r in rows if r["spotify_id"] in allowed_ids]
     stats: dict[str, int] = {
         "reccobeats_found": 0,
         "reccobeats_missed": 0,
@@ -81,7 +117,9 @@ async def enrich_tracks(
 
     # Stage 1: ReccoBeats Acoustic Features
     if reccobeats is not None:
-        rb_tracks = db.get_tracks_needing_enrichment("reccobeats", ttl, retry_errors)
+        rb_tracks = _filter_limit(
+            db.get_tracks_needing_enrichment("reccobeats", ttl, retry_errors)
+        )
         if rb_tracks:
             sp_ids = [r["spotify_id"] for r in rb_tracks]
             batch_failed = False
@@ -116,8 +154,10 @@ async def enrich_tracks(
     if listenbrainz is not None:
         lb_mbid_tracks = [
             r
-            for r in db.get_tracks_needing_enrichment(
-                "listenbrainz_mbid", ttl, retry_errors
+            for r in _filter_limit(
+                db.get_tracks_needing_enrichment(
+                    "listenbrainz_mbid", ttl, retry_errors
+                )
             )
             if not r["recording_mbid"]
         ]
@@ -157,7 +197,9 @@ async def enrich_tracks(
     ):
         mb_candidates = [
             r
-            for r in db.get_tracks_needing_enrichment("musicbrainz", ttl, retry_errors)
+            for r in _filter_limit(
+                db.get_tracks_needing_enrichment("musicbrainz", ttl, retry_errors)
+            )
             if not r["recording_mbid"] and r["isrc"]
         ]
         for row in mb_candidates:
@@ -181,8 +223,10 @@ async def enrich_tracks(
     if listenbrainz is not None:
         tag_tracks = [
             r
-            for r in db.get_tracks_needing_enrichment(
-                "listenbrainz_tags", ttl, retry_errors
+            for r in _filter_limit(
+                db.get_tracks_needing_enrichment(
+                    "listenbrainz_tags", ttl, retry_errors
+                )
             )
             if r["recording_mbid"]
         ]
@@ -211,8 +255,10 @@ async def enrich_tracks(
         if config.enrichment.enable_listenbrainz_similarity:
             sim_tracks = [
                 r
-                for r in db.get_tracks_needing_enrichment(
-                    "listenbrainz_sim", ttl, retry_errors
+                for r in _filter_limit(
+                    db.get_tracks_needing_enrichment(
+                        "listenbrainz_sim", ttl, retry_errors
+                    )
                 )
                 if r["recording_mbid"] or r["artist_mbid"]
             ]
@@ -262,7 +308,9 @@ async def enrich_tracks(
         and config.enrichment.enable_discogs_enrichment
         and config.env.discogs_token
     ):
-        discogs_tracks = db.get_tracks_needing_enrichment("discogs", ttl, retry_errors)
+        discogs_tracks = _filter_limit(
+            db.get_tracks_needing_enrichment("discogs", ttl, retry_errors)
+        )
         for row in discogs_tracks:
             sid = row["spotify_id"]
             artist_clean = normalize_artist(row["artist_name"])

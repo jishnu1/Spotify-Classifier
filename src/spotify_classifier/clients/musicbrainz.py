@@ -52,9 +52,9 @@ class MusicBrainzClient:
             await self._client.aclose()
 
     async def lookup_by_isrc(self, isrc: str) -> MusicBrainzResult | None:
-        """Query GET /ws/2/isrc/{ISRC}?inc=genres+tags+artist-credits&fmt=json."""
+        """Query GET /ws/2/isrc/{ISRC}?inc=tags+artist-credits&fmt=json."""
         url = f"{MUSICBRAINZ_BASE}/isrc/{isrc}"
-        params = {"inc": "genres+tags+artist-credits", "fmt": "json"}
+        params = {"inc": "tags+artist-credits", "fmt": "json"}
 
         async for attempt in AsyncRetrying(
             retry=retry_if_exception_type(RetryableHTTPError),

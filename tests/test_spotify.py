@@ -255,11 +255,6 @@ async def test_spotify_feb2026_items_pagination_and_sync_library(tmp_path: Path)
                 },
             )
         )
-        mock.get(
-            f"{SPOTIFY_API_BASE}/playlists/pl_other/items",
-            params={"limit": "100", "offset": "0"},
-        ).mock(return_value=httpx.Response(200, json={"items": [], "next": None}))
-
         db = Database(tmp_path / "library.db")
         cfg = AppConfig(
             database_path=tmp_path / "library.db",
@@ -325,3 +320,48 @@ def test_cli_list_playlists(tmp_path: Path):
     assert "pl_a" in res.stdout
     assert "Ambient" in res.stdout
     assert "yes" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_sync_library_playlists_only(tmp_path: Path):
+    token_path = tmp_path / "token.json"
+    token_path.write_text(
+        json.dumps(
+            {
+                "access_token": "valid_tok",
+                "refresh_token": "ref_tok",
+                "expires_at": 9999999999,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(
+            f"{SPOTIFY_API_BASE}/me/playlists", params={"limit": "50", "offset": "0"}
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": "pl1", "name": "Focus", "snapshot_id": "s1"},
+                        {"id": "pl2", "name": "Gym", "snapshot_id": "s2"},
+                    ],
+                    "next": None,
+                },
+            )
+        )
+        db = Database(tmp_path / "library.db")
+        cfg = AppConfig(
+            database_path=tmp_path / "library.db",
+            playlists=PlaylistsConfig(target_ids=["pl1"]),
+        )
+        async with SpotifyClient(client_id="cid", token_path=token_path) as sp:
+            stats = await sync_library(cfg, db, sp, playlists_only=True)
+
+    assert stats == {"liked_tracks": 0, "playlists": 2, "playlist_tracks": 0}
+    playlists = db.get_playlists()
+    assert len(playlists) == 2
+    by_id = {p["playlist_id"]: p for p in playlists}
+    assert by_id["pl1"]["is_target"] == 1
+    assert by_id["pl2"]["is_target"] == 0
