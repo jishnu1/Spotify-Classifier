@@ -131,34 +131,43 @@ async def enrich_tracks(
             return
         _log(f"[Stage 1/4] ReccoBeats: checking {len(rb_tracks)} tracks...")
         sp_ids = [r["spotify_id"] for r in rb_tracks]
-        try:
-            id_map = await reccobeats.map_tracks_batch(sp_ids)
-        except Exception as exc:
-            _log(f"  ReccoBeats batch error: {type(exc).__name__}: {exc}")
-            for sid in sp_ids:
-                db.upsert_enrichment_status(sid, "reccobeats", "error")
-            return
-
-        for idx, sid in enumerate(sp_ids, 1):
-            rb_id = id_map.get(sid)
-            if not rb_id:
-                db.upsert_enrichment_status(sid, "reccobeats", "not_found")
-                stats["reccobeats_missed"] += 1
-            else:
-                try:
-                    feats = await reccobeats.get_audio_features(rb_id)
-                    if feats:
-                        db.upsert_audio_features([{"spotify_id": sid, **feats}])
-                        db.upsert_enrichment_status(sid, "reccobeats", "found")
-                        stats["reccobeats_found"] += 1
-                    else:
-                        db.upsert_enrichment_status(sid, "reccobeats", "not_found")
-                        stats["reccobeats_missed"] += 1
-                except Exception:
-                    db.upsert_enrichment_status(sid, "reccobeats", "error")
-            if idx % 25 == 0 or idx == len(sp_ids):
+        batch_size = 30
+        processed = 0
+        for start in range(0, len(sp_ids), batch_size):
+            chunk = sp_ids[start : start + batch_size]
+            try:
+                id_map = await reccobeats.map_tracks_batch(chunk, batch_size=batch_size)
+            except Exception as exc:
                 _log(
-                    f"  ReccoBeats: {idx}/{len(sp_ids)} "
+                    f"  ReccoBeats batch {start // batch_size + 1} error: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                for sid in chunk:
+                    db.upsert_enrichment_status(sid, "reccobeats", "error")
+                processed += len(chunk)
+                continue
+
+            for sid in chunk:
+                rb_id = id_map.get(sid)
+                if not rb_id:
+                    db.upsert_enrichment_status(sid, "reccobeats", "not_found")
+                    stats["reccobeats_missed"] += 1
+                else:
+                    try:
+                        feats = await reccobeats.get_audio_features(rb_id)
+                        if feats:
+                            db.upsert_audio_features([{"spotify_id": sid, **feats}])
+                            db.upsert_enrichment_status(sid, "reccobeats", "found")
+                            stats["reccobeats_found"] += 1
+                        else:
+                            db.upsert_enrichment_status(sid, "reccobeats", "not_found")
+                            stats["reccobeats_missed"] += 1
+                    except Exception:
+                        db.upsert_enrichment_status(sid, "reccobeats", "error")
+                processed += 1
+            if processed % 150 == 0 or processed == len(sp_ids) or len(sp_ids) <= 150:
+                _log(
+                    f"  ReccoBeats: {processed}/{len(sp_ids)} "
                     f"(found={stats['reccobeats_found']}, missed={stats['reccobeats_missed']})"
                 )
 
@@ -178,38 +187,55 @@ async def enrich_tracks(
                 _log(
                     f"[Stage 2A/4] ListenBrainz MBID lookup: {len(lb_mbid_tracks)} tracks..."
                 )
-                queries = [
-                    {
-                        "artist_credit_name": normalize_artist(r["artist_name"]),
-                        "recording_name": r["normalized_name"] or r["name"],
-                        "release_name": normalize_album(r["album_name"] or ""),
-                    }
-                    for r in lb_mbid_tracks
-                ]
-                try:
-                    mbid_hits = await listenbrainz.lookup_mbids_batch(queries)
-                    for idx, row in enumerate(lb_mbid_tracks):
-                        sid = row["spotify_id"]
-                        hit = mbid_hits.get(idx)
-                        if hit and hit[0]:
-                            db.update_track_mbids(sid, hit[0], hit[1])
-                            db.upsert_enrichment_status(sid, "listenbrainz_mbid", "found")
-                            stats["listenbrainz_mbid_found"] += 1
-                        else:
-                            db.upsert_enrichment_status(
-                                sid, "listenbrainz_mbid", "not_found"
-                            )
-                            stats["listenbrainz_mbid_missed"] += 1
-                except Exception as exc:
-                    _log(f"  ListenBrainz MBID error: {type(exc).__name__}: {exc}")
-                    for row in lb_mbid_tracks:
-                        db.upsert_enrichment_status(
-                            row["spotify_id"], "listenbrainz_mbid", "error"
+                mbid_batch_size = 50
+                for start in range(0, len(lb_mbid_tracks), mbid_batch_size):
+                    chunk_rows = lb_mbid_tracks[start : start + mbid_batch_size]
+                    chunk_queries = [
+                        {
+                            "artist_credit_name": normalize_artist(r["artist_name"]),
+                            "recording_name": r["normalized_name"] or r["name"],
+                            "release_name": normalize_album(r["album_name"] or ""),
+                        }
+                        for r in chunk_rows
+                    ]
+                    try:
+                        mbid_hits = await listenbrainz.lookup_mbids_batch(
+                            chunk_queries, batch_size=mbid_batch_size
                         )
-                _log(
-                    f"  ListenBrainz MBID done: found={stats['listenbrainz_mbid_found']}, "
-                    f"missed={stats['listenbrainz_mbid_missed']}"
-                )
+                        for idx, row in enumerate(chunk_rows):
+                            sid = row["spotify_id"]
+                            hit = mbid_hits.get(idx)
+                            if hit and hit[0]:
+                                db.update_track_mbids(sid, hit[0], hit[1])
+                                db.upsert_enrichment_status(
+                                    sid, "listenbrainz_mbid", "found"
+                                )
+                                stats["listenbrainz_mbid_found"] += 1
+                            else:
+                                db.upsert_enrichment_status(
+                                    sid, "listenbrainz_mbid", "not_found"
+                                )
+                                stats["listenbrainz_mbid_missed"] += 1
+                    except Exception as exc:
+                        _log(
+                            f"  ListenBrainz MBID batch {start // mbid_batch_size + 1} error: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        for row in chunk_rows:
+                            db.upsert_enrichment_status(
+                                row["spotify_id"], "listenbrainz_mbid", "error"
+                            )
+                    done_count = min(start + mbid_batch_size, len(lb_mbid_tracks))
+                    if (
+                        done_count % 250 == 0
+                        or done_count == len(lb_mbid_tracks)
+                        or len(lb_mbid_tracks) <= 250
+                    ):
+                        _log(
+                            f"  ListenBrainz MBID: {done_count}/{len(lb_mbid_tracks)} "
+                            f"(found={stats['listenbrainz_mbid_found']}, "
+                            f"missed={stats['listenbrainz_mbid_missed']})"
+                        )
 
         # Stage 2B: MusicBrainz ISRC Fallback (only when recording_mbid IS NULL and isrc IS NOT NULL)
         if (
@@ -262,25 +288,50 @@ async def enrich_tracks(
             ]
             if tag_tracks:
                 _log(f"[Stage 3A/4] ListenBrainz bulk tags: {len(tag_tracks)} tracks...")
-                mbids = list({str(r["recording_mbid"]) for r in tag_tracks})
-                try:
-                    tags_by_mbid = await listenbrainz.bulk_tag_lookup(mbids)
-                    for row in tag_tracks:
-                        sid = row["spotify_id"]
-                        rec_mbid = str(row["recording_mbid"])
-                        tags = tags_by_mbid.get(rec_mbid, [])
-                        if tags:
-                            db.upsert_track_tags(sid, "lb_bulk_tag", tags)
-                            db.upsert_enrichment_status(sid, "listenbrainz_tags", "found")
-                            stats["listenbrainz_tags_found"] += 1
-                        else:
-                            db.upsert_enrichment_status(
-                                sid, "listenbrainz_tags", "not_found"
-                            )
-                except Exception:
-                    for row in tag_tracks:
-                        db.upsert_enrichment_status(
-                            row["spotify_id"], "listenbrainz_tags", "error"
+                rows_by_mbid: dict[str, list] = {}
+                for row in tag_tracks:
+                    rows_by_mbid.setdefault(str(row["recording_mbid"]), []).append(row)
+                mbids = list(rows_by_mbid.keys())
+                tag_batch_size = 100
+                for start in range(0, len(mbids), tag_batch_size):
+                    chunk_mbids = mbids[start : start + tag_batch_size]
+                    try:
+                        tags_by_mbid = await listenbrainz.bulk_tag_lookup(
+                            chunk_mbids, batch_size=tag_batch_size
+                        )
+                        for rec_mbid in chunk_mbids:
+                            tags = tags_by_mbid.get(rec_mbid, [])
+                            for row in rows_by_mbid[rec_mbid]:
+                                sid = row["spotify_id"]
+                                if tags:
+                                    db.upsert_track_tags(sid, "lb_bulk_tag", tags)
+                                    db.upsert_enrichment_status(
+                                        sid, "listenbrainz_tags", "found"
+                                    )
+                                    stats["listenbrainz_tags_found"] += 1
+                                else:
+                                    db.upsert_enrichment_status(
+                                        sid, "listenbrainz_tags", "not_found"
+                                    )
+                    except Exception as exc:
+                        _log(
+                            f"  ListenBrainz tags batch {start // tag_batch_size + 1} error: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        for rec_mbid in chunk_mbids:
+                            for row in rows_by_mbid[rec_mbid]:
+                                db.upsert_enrichment_status(
+                                    row["spotify_id"], "listenbrainz_tags", "error"
+                                )
+                    done_mbids = min(start + tag_batch_size, len(mbids))
+                    if (
+                        done_mbids % 500 == 0
+                        or done_mbids == len(mbids)
+                        or len(mbids) <= 500
+                    ):
+                        _log(
+                            f"  ListenBrainz tags: {done_mbids}/{len(mbids)} MBIDs "
+                            f"(tracks_found={stats['listenbrainz_tags_found']})"
                         )
 
             if config.enrichment.enable_listenbrainz_similarity:
