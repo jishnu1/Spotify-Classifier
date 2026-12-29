@@ -171,18 +171,21 @@ def train(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     env_file: Path | None = typer.Option(Path(".env"), "--env"),
 ) -> None:
-    """Train per-playlist classifiers and print GroupKFold(artist_id) metrics."""
+    """Train per-playlist classifiers and print leakage-free GroupKFold(artist_id) metrics."""
     cfg, db = _load(config_path, env_file)
-    _, reports, ablation_rows = evaluate_and_train(cfg, db, run_ablation=ablation)
+    bundle, reports, ablation_rows = evaluate_and_train(cfg, db, run_ablation=ablation)
 
-    table = Table(title="GroupKFold(artist_id) Evaluation Report")
+    table = Table(title="GroupKFold(artist_id) Evaluation Report (Leakage-Free)")
     table.add_column("Playlist", style="bold")
     table.add_column("Size", justify="right")
     table.add_column("Model")
-    table.add_column("Precision", justify="right")
-    table.add_column("Recall", justify="right")
+    table.add_column("Prec", justify="right")
+    table.add_column("Rec", justify="right")
     table.add_column("Macro-F1", justify="right")
     table.add_column("ROC-AUC", justify="right")
+    table.add_column("PR-AUC", justify="right")
+    table.add_column("Brier", justify="right")
+    table.add_column("Opt Th", justify="right")
     table.add_column("Status")
 
     for r in reports:
@@ -199,6 +202,9 @@ def train(
             f"{r['recall']:.3f}",
             f"{r['macro_f1']:.3f}",
             f"{r['roc_auc']:.3f}",
+            f"{r['pr_auc']:.3f}",
+            f"{r['brier']:.3f}",
+            f"{r['optimal_threshold']:.2f}",
             status,
         )
     console.print(table)
@@ -208,13 +214,76 @@ def train(
         ab_table.add_column("Feature Subset", style="cyan")
         ab_table.add_column("Macro-F1", justify="right")
         ab_table.add_column("ROC-AUC", justify="right")
+        ab_table.add_column("PR-AUC", justify="right")
+        ab_table.add_column("Brier", justify="right")
         for row in ablation_rows:
             ab_table.add_row(
                 row["feature_set"],
                 f"{row['macro_f1']:.3f}",
                 f"{row['roc_auc']:.3f}",
+                f"{row['pr_auc']:.3f}",
+                f"{row['brier']:.3f}",
             )
         console.print(ab_table)
+
+        cmp_rows = bundle.get("model_comparison") or []
+        if cmp_rows:
+            cmp_table = Table(title="Model Comparison (GroupKFold Mean)")
+            cmp_table.add_column("Model Family", style="cyan")
+            cmp_table.add_column("Macro-F1", justify="right")
+            cmp_table.add_column("ROC-AUC", justify="right")
+            cmp_table.add_column("PR-AUC", justify="right")
+            cmp_table.add_column("Brier", justify="right")
+            for row in cmp_rows:
+                cmp_table.add_row(
+                    row["model"],
+                    f"{row['macro_f1']:.3f}",
+                    f"{row['roc_auc']:.3f}",
+                    f"{row['pr_auc']:.3f}",
+                    f"{row['brier']:.3f}",
+                )
+            console.print(cmp_table)
+
+        temp = bundle.get("temporal_report")
+        if temp:
+            t_table = Table(
+                title=f"Temporal Holdout (Train <{temp['cutoff_year']} -> Test {temp['cutoff_year']}+)"
+            )
+            t_table.add_column("Train Tracks", justify="right")
+            t_table.add_column("Val Tracks", justify="right")
+            t_table.add_column("Playlists", justify="right")
+            t_table.add_column("Macro-F1", justify="right")
+            t_table.add_column("ROC-AUC", justify="right")
+            t_table.add_column("PR-AUC", justify="right")
+            t_table.add_column("Brier", justify="right")
+            t_table.add_row(
+                str(temp["train_tracks"]),
+                str(temp["val_tracks"]),
+                str(temp["playlists_evaluated"]),
+                f"{temp['macro_f1']:.3f}",
+                f"{temp['roc_auc']:.3f}",
+                f"{temp['pr_auc']:.3f}",
+                f"{temp['brier']:.3f}",
+            )
+            console.print(t_table)
+
+        miss = bundle.get("missingness_report") or {}
+        if miss:
+            m_table = Table(title="Enrichment Coverage Drift (MNAR Check)")
+            m_table.add_column("Release Era", style="cyan")
+            m_table.add_column("Tracks", justify="right")
+            m_table.add_column("Audio Cov.", justify="right")
+            m_table.add_column("MBID Cov.", justify="right")
+            m_table.add_column("Tag Cov.", justify="right")
+            for era, vals in miss.items():
+                m_table.add_row(
+                    era,
+                    str(int(vals["count"])),
+                    f"{vals['audio_coverage'] * 100:.1f}%",
+                    f"{vals['mbid_coverage'] * 100:.1f}%",
+                    f"{vals['tag_coverage'] * 100:.1f}%",
+                )
+            console.print(m_table)
 
 
 @app.command()

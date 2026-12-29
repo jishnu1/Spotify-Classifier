@@ -114,7 +114,7 @@ async def test_apply_dry_run_default_duplicate_guard_and_100_chunking(tmp_path: 
 def test_cli_review_acceptance_rate_and_apply_dry_run_default(tmp_path: Path):
     db_path = tmp_path / "library.db"
     cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(f'database_path: "{db_path}"\n', encoding="utf-8")
+    cfg_path.write_text(f'database_path: "{db_path.as_posix()}"\n', encoding="utf-8")
 
     db = Database(db_path)
     db.init_schema()

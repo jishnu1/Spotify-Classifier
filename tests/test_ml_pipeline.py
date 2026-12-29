@@ -283,8 +283,8 @@ def test_cli_train_ablation_and_predict(tmp_path: Path):
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
         f"""
-database_path: "{db_path}"
-model_path: "{model_path}"
+database_path: "{db_path.as_posix()}"
+model_path: "{model_path.as_posix()}"
 playlists:
   target_ids: ["pl_edm", "pl_ambient"]
   min_tracks_for_training: 10

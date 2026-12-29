@@ -52,6 +52,7 @@ class TrackRecord:
     namespaced_tags: dict[str, float]
     similar_recordings: list[tuple[str, float]]
     similar_artists: list[tuple[str, float]]
+    release_year: int | None = None
     playlist_ids: set[str] = field(default_factory=set)
 
 
@@ -148,6 +149,7 @@ def _fetch_track_records(
                 namespaced_tags=ns_tags,
                 similar_recordings=sim_recs_by_mbid.get(rec_mbid, []) if rec_mbid else [],
                 similar_artists=sim_arts_by_mbid.get(art_mbid, []) if art_mbid else [],
+                release_year=int(r["release_year"]) if r["release_year"] is not None else None,
                 playlist_ids=set(playlist_map.get(sid, set())) if playlist_map else set(),
             )
         )
@@ -248,6 +250,23 @@ def _tags_to_document(namespaced_tags: dict[str, float]) -> str:
         repeats = max(1, int(round(weight * 4)))
         tokens.extend([token] * repeats)
     return " ".join(tokens)
+
+
+class GraphFeatureScaler:
+    """log1p + StandardScaler fit strictly on training fold graph similarity features."""
+
+    def __init__(self) -> None:
+        self.scaler = StandardScaler()
+
+    def fit_transform(self, sim_mat: np.ndarray) -> np.ndarray:
+        if sim_mat.shape[0] == 0:
+            return sim_mat.astype(float)
+        return self.scaler.fit_transform(np.log1p(np.maximum(0.0, sim_mat)))
+
+    def transform(self, sim_mat: np.ndarray) -> np.ndarray:
+        if sim_mat.shape[0] == 0:
+            return sim_mat.astype(float)
+        return self.scaler.transform(np.log1p(np.maximum(0.0, sim_mat)))
 
 
 class FeatureBuilder:

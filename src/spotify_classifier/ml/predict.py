@@ -94,8 +94,13 @@ def predict_unclassified(
     }
 
     for pid, artifact in artifacts.items():
-        sim_mat = FeatureBuilder.compute_graph_similarity(
+        raw_sim_mat = FeatureBuilder.compute_graph_similarity(
             records, artifact.rec_mbids, artifact.art_mbids
+        )
+        sim_mat = (
+            artifact.graph_scaler.transform(raw_sim_mat)
+            if artifact.graph_scaler is not None
+            else raw_sim_mat
         )
         prior_mat = FeatureBuilder.compute_artist_prior(
             records,

@@ -1,6 +1,7 @@
 """Tests for Spotify OAuth PKCE client, pagination, retries, and sync CLI."""
 
 import json
+import os
 import stat
 from pathlib import Path
 
@@ -70,8 +71,9 @@ async def test_token_persistence_chmod_600_and_refresh(tmp_path: Path):
             tok = await sp.ensure_access_token()
             assert tok == "fresh_tok"
 
-    mode = stat.S_IMODE(token_path.stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":
+        mode = stat.S_IMODE(token_path.stat().st_mode)
+        assert mode == 0o600
     saved = json.loads(token_path.read_text(encoding="utf-8"))
     assert saved["refresh_token"] == "ref_tok_2"
 
@@ -291,7 +293,7 @@ async def test_spotify_feb2026_items_pagination_and_sync_library(tmp_path: Path)
 def test_cli_list_playlists(tmp_path: Path):
     db_path = tmp_path / "library.db"
     cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(f'database_path: "{db_path}"\n', encoding="utf-8")
+    cfg_path.write_text(f'database_path: "{db_path.as_posix()}"\n', encoding="utf-8")
 
     db = Database(db_path)
     db.init_schema()
