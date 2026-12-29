@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import webbrowser
 from pathlib import Path
 
 import typer
@@ -320,51 +321,87 @@ def review(
     include_auto: bool = typer.Option(
         False, "--include-auto", help="Also review 'auto' bucket predictions."
     ),
+    playlist: str | None = typer.Option(
+        None,
+        "--playlist",
+        "-p",
+        help="Filter to a target playlist name (case-insensitive substring match).",
+    ),
+    auto_open: bool = typer.Option(
+        False,
+        "--auto-open",
+        help="Automatically open each track in Spotify/browser when shown.",
+    ),
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     env_file: Path | None = typer.Option(Path(".env"), "--env"),
 ) -> None:
-    """Interactive CLI review (y/n/skip/q) with acceptance-rate tracking."""
+    """Interactive CLI review (o/y/n/skip/q) with Spotify links and acceptance-rate tracking."""
     _, db = _load(config_path, env_file)
     buckets = ["review", "auto"] if include_auto else ["review"]
     rows = db.get_predictions(buckets=buckets, decisions=["pending"])
+    if playlist:
+        needle = playlist.lower()
+        rows = [r for r in rows if needle in str(r["playlist_name"]).lower()]
     if not rows:
         console.print("[yellow]No pending predictions to review.[/yellow]")
         return
 
     run_id = rows[0]["run_id"]
     for idx, r in enumerate(rows, 1):
+        sid = r["spotify_id"]
+        spotify_url = f"https://open.spotify.com/track/{sid}"
+        spotify_uri = f"spotify:track:{sid}"
         expl = json.loads(r["explanation_json"]) if r["explanation_json"] else {}
         console.print(
             f"\n[bold][{idx}/{len(rows)}][/bold] {r['artist_name']} - [cyan]{r['track_name']}[/cyan] "
             f"-> [green]{r['playlist_name']}[/green] (p={r['probability']:.2f}, {r['bucket']})"
         )
+        console.print(f"  Listen: {spotify_url}  ([dim]{spotify_uri}[/dim])")
+        has_signal = False
         if expl.get("top_tags"):
             console.print(f"  Tags/Taxonomy: {', '.join(expl['top_tags'])}")
+            has_signal = True
         if expl.get("closest_audio_features"):
             console.print(
                 f"  Audio match: {', '.join(expl['closest_audio_features'])}"
             )
+            has_signal = True
         if expl.get("similar_recording_mbids_in_playlist"):
             console.print(
                 f"  Similar recordings in playlist: {len(expl['similar_recording_mbids_in_playlist'])}"
             )
+            has_signal = True
         if expl.get("similar_artist_mbids_in_playlist"):
             console.print(
                 f"  Similar artists in playlist: {len(expl['similar_artist_mbids_in_playlist'])}"
             )
+            has_signal = True
+        if not has_signal:
+            console.print("  [yellow]Note: No tags/audio/similarity (artist-prior only)[/yellow]")
 
-        choice = Prompt.ask(
-            "Add to playlist?", choices=["y", "n", "skip", "q"], default="skip"
-        )
+        if auto_open:
+            webbrowser.open(spotify_url)
+
+        while True:
+            choice = Prompt.ask(
+                "Add to playlist? (o=open in Spotify)",
+                choices=["o", "y", "n", "skip", "q"],
+                default="skip",
+            )
+            if choice == "o":
+                webbrowser.open(spotify_url)
+                continue
+            break
+
         if choice == "q":
             break
         if choice == "y":
             db.update_prediction_decision(
-                run_id, r["spotify_id"], r["playlist_id"], "approved"
+                run_id, sid, r["playlist_id"], "approved"
             )
         elif choice == "n":
             db.update_prediction_decision(
-                run_id, r["spotify_id"], r["playlist_id"], "rejected"
+                run_id, sid, r["playlist_id"], "rejected"
             )
 
     stats = db.get_acceptance_stats(run_id=run_id)
