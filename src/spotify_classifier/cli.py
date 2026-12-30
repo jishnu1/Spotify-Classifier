@@ -463,3 +463,74 @@ def apply(
         for t in info["tracks"]:
             table.add_row(t["track_name"], t["artist_name"], f"{t['probability']:.2f}")
         console.print(table)
+
+
+@app.command()
+def stats(
+    run_id: str | None = typer.Option(
+        None, "--run-id", help="Show stats for a specific prediction run_id."
+    ),
+    all_runs: bool = typer.Option(
+        False, "--all-runs", help="Aggregate review stats across all saved runs."
+    ),
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+    env_file: Path | None = typer.Option(Path(".env"), "--env"),
+) -> None:
+    """Show saved review and acceptance-rate stats by playlist and confidence bucket."""
+    _, db = _load(config_path, env_file)
+    label, rows = db.get_review_stats_by_playlist(run_id=run_id, all_runs=all_runs)
+    if not rows:
+        console.print("[yellow]No prediction runs found in database.[/yellow]")
+        return
+
+    def _fmt_rate(acc: int, rej: int) -> str:
+        tot = acc + rej
+        if tot == 0:
+            return "-"
+        return f"{acc}/{tot} ({acc / tot * 100:.1f}%)"
+
+    table = Table(title=f"Review & Acceptance Stats ({label})")
+    table.add_column("Playlist", style="bold")
+    table.add_column("Auto Acc.", justify="right")
+    table.add_column("Review Acc.", justify="right")
+    table.add_column("Total Acc.", justify="right")
+    table.add_column("Approved", justify="right")
+    table.add_column("Applied", justify="right")
+    table.add_column("Pending", justify="right")
+
+    totals = {
+        "auto_accepted": 0,
+        "auto_rejected": 0,
+        "review_accepted": 0,
+        "review_rejected": 0,
+        "approved": 0,
+        "applied": 0,
+        "rejected": 0,
+        "pending": 0,
+    }
+    for r in rows:
+        for k in totals:
+            totals[k] += r[k]
+        tot_acc = r["approved"] + r["applied"]
+        table.add_row(
+            r["playlist_name"],
+            _fmt_rate(r["auto_accepted"], r["auto_rejected"]),
+            _fmt_rate(r["review_accepted"], r["review_rejected"]),
+            _fmt_rate(tot_acc, r["rejected"]),
+            str(r["approved"]),
+            str(r["applied"]),
+            str(r["pending"]),
+        )
+
+    table.add_section()
+    grand_acc = totals["approved"] + totals["applied"]
+    table.add_row(
+        "[bold]Combined[/bold]",
+        f"[bold]{_fmt_rate(totals['auto_accepted'], totals['auto_rejected'])}[/bold]",
+        f"[bold]{_fmt_rate(totals['review_accepted'], totals['review_rejected'])}[/bold]",
+        f"[bold]{_fmt_rate(grand_acc, totals['rejected'])}[/bold]",
+        f"[bold]{totals['approved']}[/bold]",
+        f"[bold]{totals['applied']}[/bold]",
+        f"[bold]{totals['pending']}[/bold]",
+    )
+    console.print(table)

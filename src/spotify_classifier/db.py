@@ -701,3 +701,75 @@ class Database:
             round(accepted / reviewed, 4) if reviewed > 0 else None
         )
         return counts
+
+    def get_review_stats_by_playlist(
+        self, run_id: str | None = None, all_runs: bool = False
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Return per-playlist decision counts split by bucket (auto/review) for a run or all runs."""
+        with self.session() as conn:
+            if all_runs:
+                label = "all runs"
+                rows = conn.execute(
+                    """
+                    SELECT pr.playlist_id,
+                           COALESCE(p.name, pr.playlist_id) AS playlist_name,
+                           pr.bucket,
+                           pr.user_decision,
+                           COUNT(*) AS cnt
+                    FROM predictions pr
+                    LEFT JOIN playlists p ON pr.playlist_id = p.playlist_id
+                    GROUP BY pr.playlist_id, playlist_name, pr.bucket, pr.user_decision
+                    ORDER BY playlist_name COLLATE NOCASE;
+                    """
+                ).fetchall()
+            else:
+                target_run = run_id or self.get_latest_run_id()
+                if not target_run:
+                    return None, []
+                label = target_run
+                rows = conn.execute(
+                    """
+                    SELECT pr.playlist_id,
+                           COALESCE(p.name, pr.playlist_id) AS playlist_name,
+                           pr.bucket,
+                           pr.user_decision,
+                           COUNT(*) AS cnt
+                    FROM predictions pr
+                    LEFT JOIN playlists p ON pr.playlist_id = p.playlist_id
+                    WHERE pr.run_id = ?
+                    GROUP BY pr.playlist_id, playlist_name, pr.bucket, pr.user_decision
+                    ORDER BY playlist_name COLLATE NOCASE;
+                    """,
+                    (target_run,),
+                ).fetchall()
+
+        by_pl: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            pid = str(r["playlist_id"])
+            entry = by_pl.setdefault(
+                pid,
+                {
+                    "playlist_id": pid,
+                    "playlist_name": str(r["playlist_name"]),
+                    "auto_accepted": 0,
+                    "auto_rejected": 0,
+                    "review_accepted": 0,
+                    "review_rejected": 0,
+                    "approved": 0,
+                    "applied": 0,
+                    "rejected": 0,
+                    "pending": 0,
+                },
+            )
+            bucket = str(r["bucket"])
+            dec = str(r["user_decision"])
+            cnt = int(r["cnt"])
+            if dec in ("approved", "applied", "rejected", "pending"):
+                entry[dec] += cnt
+            if bucket in ("auto", "review"):
+                if dec in ("approved", "applied"):
+                    entry[f"{bucket}_accepted"] += cnt
+                elif dec == "rejected":
+                    entry[f"{bucket}_rejected"] += cnt
+
+        return label, list(by_pl.values())
