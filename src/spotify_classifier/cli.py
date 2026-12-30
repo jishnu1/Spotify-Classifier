@@ -346,6 +346,30 @@ def review(
         console.print("[yellow]No pending predictions to review.[/yellow]")
         return
 
+    if playlist:
+        profiles = db.get_playlist_profiles(playlist_filter=playlist)
+        if profiles:
+            pf = profiles[0]
+            a = pf["audio"]
+            artist_str = ", ".join(f"{n} ({c})" for n, c in pf["top_artists"][:4]) or "-"
+            tag_str = ", ".join(t for t, _ in pf["top_tags"][:5]) or "-"
+            console.print(
+                f"\n[bold underline]Playlist Guide: {pf['name']} ({pf['size']} tracks)[/bold underline]"
+            )
+            console.print(f"  Top artists: {artist_str}")
+            console.print(f"  Top tags:    {tag_str}")
+            if a and a.get("audio_n"):
+                console.print(
+                    f"  Avg audio:   tempo={a['tempo']:.0f} BPM, energy={a['energy']:.2f}, "
+                    f"dance={a['danceability']:.2f}, valence={a['valence']:.2f}, "
+                    f"acoustic={a['acousticness']:.2f}"
+                )
+            if pf["overlaps"]:
+                ov = ", ".join(
+                    f"{nm} ({pct * 100:.0f}%)" for nm, _, pct in pf["overlaps"]
+                )
+                console.print(f"  Overlaps:    {ov}")
+
     run_id = rows[0]["run_id"]
     for idx, r in enumerate(rows, 1):
         sid = r["spotify_id"]
@@ -377,7 +401,9 @@ def review(
             )
             has_signal = True
         if not has_signal:
-            console.print("  [yellow]Note: No tags/audio/similarity (artist-prior only)[/yellow]")
+            console.print(
+                "  [yellow]Note: No tags/audio/similarity (prediction relies on basic track metadata / artist prior)[/yellow]"
+            )
 
         if auto_open:
             webbrowser.open(spotify_url)
@@ -534,3 +560,74 @@ def stats(
         f"[bold]{totals['pending']}[/bold]",
     )
     console.print(table)
+
+
+@app.command()
+def describe(
+    playlist: str | None = typer.Option(
+        None,
+        "--playlist",
+        "-p",
+        help="Filter to a target playlist name (case-insensitive substring; comma-separate to compare several).",
+    ),
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
+    env_file: Path | None = typer.Option(Path(".env"), "--env"),
+) -> None:
+    """Describe target playlists (top artists, tags, audio vibe, and playlist overlap)."""
+    _, db = _load(config_path, env_file)
+    if playlist and "," in playlist:
+        profiles = []
+        seen: set[str] = set()
+        for part in playlist.split(","):
+            term = part.strip()
+            if not term:
+                continue
+            for pf in db.get_playlist_profiles(playlist_filter=term):
+                if pf["playlist_id"] not in seen:
+                    seen.add(pf["playlist_id"])
+                    profiles.append(pf)
+    else:
+        profiles = db.get_playlist_profiles(playlist_filter=playlist)
+
+    if not profiles:
+        console.print("[yellow]No matching target playlists found.[/yellow]")
+        return
+
+    table = Table(title="Target Playlist Profiles")
+    table.add_column("Playlist", style="bold")
+    table.add_column("Size", justify="right")
+    table.add_column("BPM", justify="right")
+    table.add_column("Energy", justify="right")
+    table.add_column("Dance", justify="right")
+    table.add_column("Valence", justify="right")
+    table.add_column("Acoustic", justify="right")
+    table.add_column("Avg Yr", justify="right")
+    for pf in profiles:
+        a = pf["audio"]
+        has_a = bool(a and a.get("audio_n"))
+        table.add_row(
+            pf["name"],
+            str(pf["size"]),
+            f"{a['tempo']:.0f}" if has_a else "-",
+            f"{a['energy']:.2f}" if has_a else "-",
+            f"{a['danceability']:.2f}" if has_a else "-",
+            f"{a['valence']:.2f}" if has_a else "-",
+            f"{a['acousticness']:.2f}" if has_a else "-",
+            f"{a['avg_year']:.0f}" if a and a.get("avg_year") else "-",
+        )
+    console.print(table)
+
+    for pf in profiles:
+        console.print(f"\n[bold cyan]{pf['name']}[/bold cyan] ({pf['size']} tracks)")
+        artists = ", ".join(f"{n} ({c})" for n, c in pf["top_artists"]) or "-"
+        tags = ", ".join(f"{t} ({c})" for t, c in pf["top_tags"]) or "-"
+        console.print(f"  Top artists: {artists}")
+        console.print(f"  Top tags:    {tags}")
+        if pf["overlaps"]:
+            ov = ", ".join(
+                f"{nm}: {cnt} shared ({pct * 100:.0f}%)"
+                for nm, cnt, pct in pf["overlaps"]
+            )
+            console.print(f"  Most similar (overlap): {ov}")
+        else:
+            console.print("  Most similar (overlap): none")

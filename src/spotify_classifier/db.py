@@ -773,3 +773,127 @@ class Database:
                     entry[f"{bucket}_rejected"] += cnt
 
         return label, list(by_pl.values())
+
+    def get_playlist_profiles(
+        self, playlist_filter: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Build descriptive profiles for target playlists (artists, tags, audio, overlap)."""
+        with self.session() as conn:
+            target_rows = conn.execute(
+                """
+                SELECT p.playlist_id, p.name, COUNT(pt.spotify_id) AS cnt
+                FROM playlists p
+                JOIN playlist_tracks pt ON p.playlist_id = pt.playlist_id
+                WHERE p.is_target = 1
+                GROUP BY p.playlist_id
+                ORDER BY p.name COLLATE NOCASE;
+                """
+            ).fetchall()
+            if not target_rows:
+                return []
+
+            all_pids = [str(r["playlist_id"]) for r in target_rows]
+            name_by_pid = {str(r["playlist_id"]): str(r["name"]) for r in target_rows}
+            ph = ",".join("?" for _ in all_pids)
+
+            # Track sets per target playlist for overlap calculation
+            track_sets: dict[str, set[str]] = {pid: set() for pid in all_pids}
+            for r in conn.execute(
+                f"SELECT playlist_id, spotify_id FROM playlist_tracks WHERE playlist_id IN ({ph});",
+                all_pids,
+            ).fetchall():
+                track_sets[str(r["playlist_id"])].add(str(r["spotify_id"]))
+
+            selected = [
+                r
+                for r in target_rows
+                if not playlist_filter
+                or playlist_filter.lower() in str(r["name"]).lower()
+            ]
+            profiles: list[dict[str, Any]] = []
+            for row in selected:
+                pid = str(row["playlist_id"])
+                pname = str(row["name"])
+                size = int(row["cnt"])
+
+                top_artists = [
+                    (str(r["artist_name"]), int(r["cnt"]))
+                    for r in conn.execute(
+                        """
+                        SELECT t.artist_name, COUNT(*) AS cnt
+                        FROM playlist_tracks pt
+                        JOIN tracks t ON pt.spotify_id = t.spotify_id
+                        WHERE pt.playlist_id = ?
+                        GROUP BY t.artist_id, t.artist_name
+                        ORDER BY cnt DESC, t.artist_name COLLATE NOCASE
+                        LIMIT 5;
+                        """,
+                        (pid,),
+                    ).fetchall()
+                ]
+
+                top_tags = [
+                    (str(r["tag_tok"]), int(r["cnt"]))
+                    for r in conn.execute(
+                        """
+                        SELECT (CASE tt.source
+                                    WHEN 'discogs_style' THEN 'style:'
+                                    WHEN 'discogs_genre' THEN 'genre:'
+                                    ELSE 'tag:'
+                                END || tt.tag) AS tag_tok,
+                               COUNT(DISTINCT tt.spotify_id) AS cnt
+                        FROM playlist_tracks pt
+                        JOIN track_tags tt ON pt.spotify_id = tt.spotify_id
+                        WHERE pt.playlist_id = ?
+                        GROUP BY tag_tok
+                        ORDER BY cnt DESC
+                        LIMIT 6;
+                        """,
+                        (pid,),
+                    ).fetchall()
+                ]
+
+                audio_row = conn.execute(
+                    """
+                    SELECT AVG(af.tempo) AS tempo,
+                           AVG(af.energy) AS energy,
+                           AVG(af.danceability) AS danceability,
+                           AVG(af.valence) AS valence,
+                           AVG(af.acousticness) AS acousticness,
+                           AVG(af.instrumentalness) AS instrumentalness,
+                           AVG(CASE WHEN t.release_year >= 1900 THEN t.release_year END) AS avg_year,
+                           COUNT(af.spotify_id) AS audio_n
+                    FROM playlist_tracks pt
+                    JOIN tracks t ON pt.spotify_id = t.spotify_id
+                    LEFT JOIN audio_features af ON pt.spotify_id = af.spotify_id
+                    WHERE pt.playlist_id = ?;
+                    """,
+                    (pid,),
+                ).fetchone()
+
+                # Compute overlap with other target playlists (% of this playlist shared)
+                my_tracks = track_sets[pid]
+                overlaps: list[tuple[str, int, float]] = []
+                if my_tracks:
+                    for other_pid in all_pids:
+                        if other_pid == pid:
+                            continue
+                        shared = len(my_tracks & track_sets[other_pid])
+                        if shared > 0:
+                            overlaps.append(
+                                (name_by_pid[other_pid], shared, shared / len(my_tracks))
+                            )
+                overlaps.sort(key=lambda x: x[1], reverse=True)
+
+                profiles.append(
+                    {
+                        "playlist_id": pid,
+                        "name": pname,
+                        "size": size,
+                        "top_artists": top_artists,
+                        "top_tags": top_tags,
+                        "audio": dict(audio_row) if audio_row else {},
+                        "overlaps": overlaps[:3],
+                    }
+                )
+            return profiles

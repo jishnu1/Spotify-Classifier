@@ -112,11 +112,12 @@ def parse_track_item(
     album = item.get("album") or {}
     album_name = album.get("name")
     release_date = str(album.get("release_date") or "")
-    release_year = (
+    raw_year = (
         int(release_date[:4])
         if len(release_date) >= 4 and release_date[:4].isdigit()
         else None
     )
+    release_year = raw_year if (raw_year is not None and raw_year >= 1900) else None
 
     external_ids = item.get("external_ids") or {}
     isrc = external_ids.get("isrc")

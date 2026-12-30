@@ -130,11 +130,15 @@ def _fetch_track_records(
                 ns_tags[lbl_tok] = max(ns_tags.get(lbl_tok, 0.0), 0.8)
 
         acoustic = [
-            float(r[col]) if r[col] is not None else np.nan
+            float(r[col])
+            if (r[col] is not None and not (col == "release_year" and float(r[col]) < 1900))
+            else np.nan
             for col in ACOUSTIC_COLUMNS
         ]
         rec_mbid = str(r["recording_mbid"]) if r["recording_mbid"] else None
         art_mbid = str(r["artist_mbid"]) if r["artist_mbid"] else None
+        raw_year = int(r["release_year"]) if r["release_year"] is not None else None
+        release_year = raw_year if (raw_year is not None and raw_year >= 1900) else None
         records.append(
             TrackRecord(
                 spotify_id=sid,
@@ -149,7 +153,7 @@ def _fetch_track_records(
                 namespaced_tags=ns_tags,
                 similar_recordings=sim_recs_by_mbid.get(rec_mbid, []) if rec_mbid else [],
                 similar_artists=sim_arts_by_mbid.get(art_mbid, []) if art_mbid else [],
-                release_year=int(r["release_year"]) if r["release_year"] is not None else None,
+                release_year=release_year,
                 playlist_ids=set(playlist_map.get(sid, set())) if playlist_map else set(),
             )
         )
