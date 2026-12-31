@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import webbrowser
 from pathlib import Path
 
@@ -340,8 +341,15 @@ def review(
     buckets = ["review", "auto"] if include_auto else ["review"]
     rows = db.get_predictions(buckets=buckets, decisions=["pending"])
     if playlist:
-        needle = playlist.lower()
-        rows = [r for r in rows if needle in str(r["playlist_name"]).lower()]
+        needle = playlist.strip().lower()
+        def _norm_name(s: str) -> str:
+            return re.sub(r"[^\w\s&+-]", "", s).strip().lower()
+        exact = [r for r in rows if _norm_name(str(r["playlist_name"])) == needle]
+        if exact:
+            rows = exact
+        else:
+            pat = re.compile(rf"\b{re.escape(needle)}\b")
+            rows = [r for r in rows if pat.search(str(r["playlist_name"]).lower())]
     if not rows:
         console.print("[yellow]No pending predictions to review.[/yellow]")
         return

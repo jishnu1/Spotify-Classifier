@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -804,12 +805,22 @@ class Database:
             ).fetchall():
                 track_sets[str(r["playlist_id"])].add(str(r["spotify_id"]))
 
-            selected = [
-                r
-                for r in target_rows
-                if not playlist_filter
-                or playlist_filter.lower() in str(r["name"]).lower()
-            ]
+            if playlist_filter:
+                needle = playlist_filter.strip().lower()
+                def _norm_name(s: str) -> str:
+                    return re.sub(r"[^\w\s&+-]", "", s).strip().lower()
+                exact = [
+                    r for r in target_rows if _norm_name(str(r["name"])) == needle
+                ]
+                if exact:
+                    selected = exact
+                else:
+                    pat = re.compile(rf"\b{re.escape(needle)}\b")
+                    selected = [
+                        r for r in target_rows if pat.search(str(r["name"]).lower())
+                    ]
+            else:
+                selected = list(target_rows)
             profiles: list[dict[str, Any]] = []
             for row in selected:
                 pid = str(row["playlist_id"])
