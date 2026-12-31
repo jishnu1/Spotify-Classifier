@@ -1,5 +1,9 @@
 # Spotify Classifier
 
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![Tests](https://img.shields.io/badge/tests-25%20passing-brightgreen)
+![APIs](https://img.shields.io/badge/APIs-100%25%20free-1db954)
+
 An end-to-end **multi-label machine learning pipeline** that classifies unplaylisted Spotify Liked Songs into your own playlists using **100% free music APIs** (ReccoBeats, ListenBrainz Labs, MusicBrainz, and Discogs), leakage-free cross-validation, calibrated probabilities, and a human-in-the-loop review workflow.
 
 ---
@@ -84,6 +88,8 @@ All offline scores below use **5-fold `GroupKFold(artist_id)`** — meaning ever
 
 Tests how much each data source contributes on its own vs. combined:
 
+![Feature Ablation Study](docs/ablation_metrics.png)
+
 | Feature Subset | Macro-F1 | ROC-AUC | PR-AUC | Brier |
 | --- | ---: | ---: | ---: | ---: |
 | Audio Only | `0.550` | `0.811` | `0.250` | `0.047` |
@@ -120,6 +126,26 @@ Why the drop? Check **missing-not-at-random (MNAR)** enrichment coverage by rele
 | `2025+` | `1,000` | **27.1%** | **49.2%** | **27.2%** |
 
 **Takeaway:** The model generalizes strongly to unseen artists (`0.918` ROC-AUC), and the performance drop on brand-new releases is primarily driven by **free API indexing lag** rather than model overfitting.
+
+### 4. Real-World Human-in-the-Loop Acceptance Rate
+
+Evaluated directly by listening to and reviewing **389 predictions across 8 playlists** via `spotify-classifier review` (`360` approved tracks applied straight back to Spotify):
+
+![Real-World Human Acceptance Rates](docs/acceptance_rates.png)
+
+| Playlist | `auto` (`p ≥ 0.75`) | `review` (`0.45–0.74`) | Total |
+| --- | ---: | ---: | ---: |
+| Foreign | `9 / 9` (100.0%) | `11 / 11` (100.0%) | **20 / 20 (100.0%)** |
+| Trap | `6 / 6` (100.0%) | `26 / 26` (100.0%) | **32 / 32 (100.0%)** |
+| Rap | `3 / 3` (100.0%) | `15 / 15` (100.0%) | **18 / 18 (100.0%)** |
+| Synthwave | `64 / 64` (100.0%) | `29 / 32` (90.6%) | **93 / 96 (96.9%)** |
+| K-Pop | `115 / 117` (98.3%) | `17 / 30` (56.7%) | **132 / 147 (89.8%)** |
+| Rock | `20 / 22` (90.9%) | `6 / 7` (85.7%) | **26 / 29 (89.7%)** |
+| Indie Pop | `15 / 16` (93.8%) | `10 / 12` (83.3%) | **25 / 28 (89.3%)** |
+| Drumstep | `9 / 10` (90.0%) | `5 / 9` (55.6%) | **14 / 19 (73.7%)** |
+| **Combined** | **`241 / 247` (97.6%)** | **`119 / 142` (83.8%)** | **`360 / 389` (92.5%)** |
+
+**Takeaway:** High-confidence `auto` predictions achieved **`97.6%` acceptance** vs. **`83.8%` for `review`** (+13.8 percentage points), confirming that the calibrated probabilities cleanly separate safe auto-additions from uncertain edge cases.
 
 ### Reading the Metrics (Quick Glossary)
 - **ROC-AUC** (`0.5` = random, `1.0` = perfect): How well the model ranks true playlist tracks above non-playlist tracks.
@@ -185,17 +211,33 @@ spotify-classifier enrich --retry-errors
 # Train models + run ablation, model comparison, temporal holdout & MNAR check
 spotify-classifier train --ablation
 
+# Inspect playlist profiles & overlap before reviewing
+spotify-classifier describe --playlist "Trap,Rap,Hip-Hop"
+
 # Predict playlists for unclassified Liked Songs (saves to SQLite; optional CSV export)
 spotify-classifier predict --export-csv predictions.csv
 
-# Interactively review medium-confidence matches (y/n/skip/q) with acceptance-rate tracking
-spotify-classifier review
+# Interactively review one playlist at a time (o=open in Spotify, y/n/skip/u=undo/q)
+spotify-classifier review --playlist "Synthwave" --include-auto
+
+# View saved acceptance-rate stats across playlists and confidence buckets
+spotify-classifier stats
 
 # Preview playlist diffs (default is --dry-run)
 spotify-classifier apply
 
 # Write approved predictions to Spotify
 spotify-classifier apply --no-dry-run
+```
+
+### Sample Interactive Review Output
+```text
+[1/96] Essenger - Downfall - Instrumental -> Synthwave (p=0.98, auto)
+  Listen: https://open.spotify.com/track/0oOG7S6AEoai5aFRhqHX7Z  (spotify:track:0oOG7S6AEoai5aFRhqHX7Z)
+  Tags/Taxonomy: tag:electronic, style:synthwave, tag:synthwave
+  Audio match: liveness, speechiness
+  Similar artists in playlist: 5
+Add to playlist? (o=open, u=undo) [o/y/n/skip/u/q] (skip): y
 ```
 
 ---
@@ -206,11 +248,14 @@ spotify-classifier apply --no-dry-run
 ├── config.yaml                 # Target playlists, rate limits, thresholds
 ├── .env.example                # API credential template
 ├── DESIGN.md                   # Original v2 technical specification
+├── docs/
+│   ├── ablation_metrics.png    # Feature ablation chart embedded in README
+│   └── acceptance_rates.png    # Real-world human acceptance rate chart
 ├── data/
 │   ├── library.db              # SQLite cache (tracks, features, tags, graphs, predictions)
 │   └── model_bundle.joblib     # Saved FeatureBuilder, scalers, and per-playlist models
 ├── src/spotify_classifier/
-│   ├── cli.py                  # Typer CLI commands (sync, enrich, train, predict, review, apply)
+│   ├── cli.py                  # Typer CLI commands (sync, enrich, train, predict, describe, review, stats, apply)
 │   ├── config.py               # Pydantic settings & YAML config loader
 │   ├── db.py                   # SQLite schema & repository helpers
 │   ├── normalize.py            # Artist/album/title/tag normalization
@@ -243,6 +288,9 @@ Uses `respx` to mock all external HTTP APIs (Spotify, ReccoBeats, ListenBrainz, 
 
 ## Known Limitations & Future Work
 - **Cold-start for brand-new releases:** As shown in the temporal holdout, `2025+` tracks have ~27% audio and tag coverage on free APIs. An artist-level tag/genre fallback cached by `artist_id` would improve cold-start recall at low API cost.
-- **Per-playlist inference thresholds:** `train` now computes and saves each playlist's F1-optimal threshold (`optimal_threshold`), while `predict` currently still filters using the global `review_threshold` from `config.yaml`.
-- **Real-world human evaluation:** Running `review` across 100–200 unclassified songs will measure actual acceptance rates per confidence bucket (`auto` vs. `review`) to pair with offline metrics.
+- **Overlapping playlist consolidation:** Some playlists share very similar artists, tags, and audio vibes (e.g., `Rap` and `Hip-Hop R&B`). Merging overlapping playlists into cleaner categories should reduce boundary ambiguity and boost multi-label precision/recall.
+- **Label-noise cleanup:** Auditing training playlists for mislabeled entries and unintended multi-playlist duplicates (using high-confidence model disagreements) will improve both training quality and downstream predictions.
+- **Per-playlist inference thresholds:** `train` computes and saves each playlist's F1-optimal threshold (`optimal_threshold`), while `predict` currently filters using the global `review_threshold` from `config.yaml`.
+- **Automated CI (GitHub Actions):** Adding a workflow to run `pytest` automatically on every push and pull request.
 - **Audio embeddings:** Adding spectrogram/audio-embedding models (e.g., CLAP or MERT) on 30-second previews (where available) could eliminate dependence on external audio-feature catalogs.
+- **Full-library human evaluation:** Extending the interactive review beyond the initial 8 playlists (389 reviewed tracks) to cover the remaining larger playlists (`Dance`, `Trance`, `Pop`, `Hindi Punjabi`, etc.).
