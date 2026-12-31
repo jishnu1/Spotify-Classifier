@@ -335,7 +335,7 @@ def review(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c"),
     env_file: Path | None = typer.Option(Path(".env"), "--env"),
 ) -> None:
-    """Interactive CLI review (o/y/n/skip/q) with Spotify links and acceptance-rate tracking."""
+    """Interactive CLI review (o/y/n/skip/u/q) with Spotify links and acceptance-rate tracking."""
     _, db = _load(config_path, env_file)
     buckets = ["review", "auto"] if include_auto else ["review"]
     rows = db.get_predictions(buckets=buckets, decisions=["pending"])
@@ -371,7 +371,11 @@ def review(
                 console.print(f"  Overlaps:    {ov}")
 
     run_id = rows[0]["run_id"]
-    for idx, r in enumerate(rows, 1):
+    history: list[int] = []
+    i = 0
+    while i < len(rows):
+        r = rows[i]
+        idx = i + 1
         sid = r["spotify_id"]
         spotify_url = f"https://open.spotify.com/track/{sid}"
         spotify_uri = f"spotify:track:{sid}"
@@ -408,17 +412,36 @@ def review(
         if auto_open:
             webbrowser.open(spotify_url)
 
+        undone = False
         while True:
             choice = Prompt.ask(
-                "Add to playlist? (o=open in Spotify)",
-                choices=["o", "y", "n", "skip", "q"],
+                "Add to playlist? (o=open, u=undo)",
+                choices=["o", "y", "n", "skip", "u", "q"],
                 default="skip",
             )
             if choice == "o":
                 webbrowser.open(spotify_url)
                 continue
+            if choice == "u":
+                if not history:
+                    console.print("  [yellow]Nothing to undo yet.[/yellow]")
+                    continue
+                prev_i = history.pop()
+                prev_r = rows[prev_i]
+                db.update_prediction_decision(
+                    run_id, prev_r["spotify_id"], prev_r["playlist_id"], "pending"
+                )
+                console.print(
+                    f"  [yellow]Undid:[/yellow] {prev_r['artist_name']} - "
+                    f"{prev_r['track_name']} (reset to pending)."
+                )
+                i = prev_i
+                undone = True
+                break
             break
 
+        if undone:
+            continue
         if choice == "q":
             break
         if choice == "y":
@@ -429,6 +452,8 @@ def review(
             db.update_prediction_decision(
                 run_id, sid, r["playlist_id"], "rejected"
             )
+        history.append(i)
+        i += 1
 
     stats = db.get_acceptance_stats(run_id=run_id)
     rate_str = (
